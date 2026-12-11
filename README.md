@@ -74,5 +74,5 @@ forms) take the slots RV64 uses for `c.ld`/`c.sd`.
 `cargo run --release --example bench`
 
 Run the expanded suite with `cargo run --release --example bench_workloads`.
-See [PERFORMANCE.md](PERFORMANCE.md) for the benchmark results,
-reproduction commands, and optional QEMU differential test.
+See the [English performance summary](PERFORMANCE.en.md) or the
+[full Japanese report](PERFORMANCE.md) for benchmark results and reproduction commands.
