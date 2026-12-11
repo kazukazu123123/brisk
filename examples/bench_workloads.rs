@@ -140,6 +140,52 @@ fn virtual_memory(hart: &mut Hart, ram: &mut Ram, rv32: bool, miss: bool) {
     );
 }
 
+const CRC_DATA: usize = 0x2000;
+const CRC_BYTES: usize = 64 * 1024;
+const CRC_POLY: u32 = 0xedb8_8320;
+
+fn crc_bits(mut crc: u32) -> u32 {
+    for _ in 0..8 {
+        crc = (crc >> 1) ^ (CRC_POLY & 0u32.wrapping_sub(crc & 1));
+    }
+    crc
+}
+
+fn prepare_crc32(hart: &mut Hart, ram: &mut Ram) {
+    let table = 0x1000;
+    for byte in 0..256 {
+        ram.word(table + byte * 4, crc_bits(byte as u32));
+    }
+    for (index, byte) in ram.0[CRC_DATA..CRC_DATA + CRC_BYTES].iter_mut().enumerate() {
+        *byte = (index as u32 ^ (index as u32 >> 6)).wrapping_mul(173) as u8;
+    }
+    hart.regs[1] = CRC_DATA as u64;
+    hart.regs[2] = (CRC_DATA + CRC_BYTES) as u64;
+    hart.regs[3] = hart.regs[1];
+    hart.regs[4] = u32::MAX as u64;
+    hart.regs[5] = table as u64;
+    hart.regs[10] = u32::MAX as u64;
+    ram.code(
+        0,
+        &[
+            imm(0x03, 6, 4, 3, 0), // lbu
+            xor(6, 4, 6),
+            imm(0x13, 6, 7, 6, 255),
+            imm(0x13, 6, 1, 6, 2),
+            reg(0x33, 6, 0, 5, 6, 0),
+            imm(0x03, 6, 6, 6, 0), // lwu from the CRC table
+            imm(0x13, 4, 5, 4, 8),
+            xor(4, 4, 6),
+            addi(3, 3, 1),
+            branch(1, 3, 2, -36),
+            imm(0x13, 8, 4, 4, -1), // retain the completed checksum
+            addi(3, 1, 0),
+            addi(4, 10, 0),
+            jal(-52),
+        ],
+    );
+}
+
 const CASES: &[&str] = &[
     "long-block",
     "block-transitions",
@@ -159,6 +205,7 @@ const CASES: &[&str] = &[
     "softfloat",
     "self-modifying",
     "xorshift-checksum",
+    "crc32",
 ];
 
 fn setup(name: &str) -> (Hart, Ram) {
@@ -285,6 +332,7 @@ fn setup(name: &str) -> (Hart, Ram) {
                 ],
             );
         }
+        "crc32" => prepare_crc32(&mut hart, &mut ram),
         "xorshift-checksum" => {
             // xorshift64 (13, 7, 17), streaming words through a 4 KiB ring
             // and folding a shifted word into a rolling checksum.
@@ -343,6 +391,13 @@ fn main() {
             hart.pc, hart.csr.mcause
         );
         assert_eq!(result.steps, budget, "{name}");
+        if name == "crc32" && budget > CRC_BYTES as u64 * 10 {
+            let data = &ram.0[CRC_DATA..CRC_DATA + CRC_BYTES];
+            let expected = !data
+                .iter()
+                .fold(u32::MAX, |crc, &byte| crc_bits(crc ^ byte as u32));
+            assert_eq!(hart.regs[8] as u32, expected, "guest CRC-32");
+        }
         println!(
             "{name}: {:.2} MIPS ({} steps in {elapsed:.3}s)",
             result.steps as f64 / elapsed / 1e6,
