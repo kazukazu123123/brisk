@@ -1,9 +1,11 @@
 //! The hart (hardware thread) and its run loop with block cache.
 
+mod cached;
 mod exec;
 mod exec_fp;
 mod mmu;
 
+use cached::CachedInst;
 pub(crate) use mmu::{Access, Fault};
 use mmu::{TLB_ENTRIES, TlbEntry};
 
@@ -71,7 +73,9 @@ struct Block {
     priv_mode: Priv,
     satp: u64,
     generation: u64,
-    insts: Vec<Decoded>,
+    insts: Vec<CachedInst>,
+    other: Vec<Decoded>,
+    tail_pc: u64,
     tail: BlockTail,
     /// PC immediately after the last instruction, already wrapped to XLEN.
     end_pc: u64,
@@ -323,10 +327,9 @@ impl Hart {
             loop {
                 let remaining = budget - done;
                 let limit = (block.insts.len() as u64).min(remaining) as usize;
-                let mut pc = block_pc;
-                for (index, dec) in block.insts[..limit].iter().enumerate() {
-                    match self.exec(bus, dec, pc) {
-                        Flow::Next => pc = pc.wrapping_add(dec.len as u64) & self.xlen_mask,
+                for (index, inst) in block.insts[..limit].iter().enumerate() {
+                    match self.exec_cached(bus, inst, &block.other, block_pc) {
+                        Flow::Next => {}
                         Flow::Jump(target) => {
                             // Privileged returns still use the single-instruction executor.
                             self.pc = target & self.xlen_mask;
@@ -334,7 +337,8 @@ impl Hart {
                             continue 'blocks;
                         }
                         Flow::Wfi => {
-                            self.pc = pc.wrapping_add(4) & self.xlen_mask;
+                            self.pc =
+                                inst.pc(block_pc, self.xlen_mask).wrapping_add(4) & self.xlen_mask;
                             done += index as u64 + 1;
                             if self.csr.mie & self.csr.mip() == 0 {
                                 self.wfi = true;
@@ -343,6 +347,7 @@ impl Hart {
                             continue 'blocks;
                         }
                         Flow::Trap { cause, tval } => {
+                            let pc = inst.pc(block_pc, self.xlen_mask);
                             self.pc = pc;
                             done += index as u64 + 1;
                             if let Some(exit) = self.enter_trap(cause, tval, pc) {
@@ -353,7 +358,10 @@ impl Hart {
                     }
                 }
                 if remaining < block_steps {
-                    self.pc = pc;
+                    self.pc = block
+                        .insts
+                        .get(limit)
+                        .map_or(block.tail_pc, |inst| inst.pc(block_pc, self.xlen_mask));
                     return self.finish(budget, None);
                 }
                 done += block_steps;
@@ -438,9 +446,11 @@ impl Hart {
     #[cold]
     fn decode_block(&mut self, bus: &mut impl Bus, pc: u64) -> Result<Block, (u64, u64)> {
         let mut insts = Vec::with_capacity(16);
+        let mut other = Vec::new();
         let mut phys_pages: Vec<u64> = Vec::new();
         let mut cur = pc;
         let mut tail = BlockTail::Fallthrough;
+        let mut tail_pc = pc;
         loop {
             let (lo, pa) = match self.read_mem_pa(bus, cur, 2, Access::Fetch) {
                 Ok((v, pa)) => (v as u16, pa),
@@ -490,13 +500,15 @@ impl Hart {
                             target: target(off),
                         },
                         _ => {
-                            insts.push(dec);
+                            let offset = inst_pc.wrapping_sub(pc) as u8;
+                            insts.push(CachedInst::lower(dec, offset, self.is32, &mut other));
                             if dec.inst.ends_block() || insts.len() >= BLOCK_MAX {
                                 break;
                             }
                             continue;
                         }
                     };
+                    tail_pc = inst_pc;
                     break;
                 }
                 None => {
@@ -518,6 +530,8 @@ impl Hart {
             satp: self.csr.satp,
             generation: self.cache_gen,
             insts,
+            other,
+            tail_pc,
             tail,
             end_pc: cur,
             phys_pages,

@@ -6,8 +6,8 @@ use crate::decode::{AluOp, AmoOp, BranchOp, CsrOp, Decoded, Inst};
 use crate::hart::{Access, Fault, Flow, Hart, Priv};
 
 impl Hart {
-    #[inline]
-    pub(crate) fn exec(&mut self, bus: &mut impl Bus, dec: &Decoded, pc: u64) -> Flow {
+    #[inline(never)]
+    pub(super) fn exec(&mut self, bus: &mut impl Bus, dec: &Decoded, pc: u64) -> Flow {
         match dec.inst {
             Inst::Lui { rd, imm } => {
                 self.set_reg(rd, imm);
