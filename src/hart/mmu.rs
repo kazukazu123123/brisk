@@ -529,11 +529,17 @@ impl Hart {
             // Bloom pre-filter first: most stores miss it and skip
             // the hash-set lookup entirely.
             let page = pa >> 12;
-            if self.code_page_bloom & code_page_bit(page) != 0 && self.code_pages.contains(&page) {
-                self.invalidate_cache();
+            if self.code_page_bloom & code_page_bit(page) != 0 {
+                self.check_code_page(page);
             }
         }
         result
+    }
+    #[cold]
+    fn check_code_page(&mut self, page: u64) {
+        if self.code_pages.contains(&page) {
+            self.invalidate_cache();
+        }
     }
 }
 

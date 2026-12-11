@@ -94,6 +94,7 @@ struct Block {
     generation: u64,
     body: BlockBody,
     integer_loop: bool,
+    integer_mem: bool,
     other: Vec<Decoded>,
     tail_pc: u64,
     tail: BlockTail,
@@ -355,11 +356,14 @@ impl Hart {
                     break;
                 }
             }
+            // CSR writes and privilege returns end the block. No
+            // instruction can change this permission during its body.
+            let fast_data = block.integer_mem && self.fast_phys(Access::Load);
             loop {
                 let remaining = budget - done;
                 let limit = (body.len() as u64).min(remaining) as usize;
                 for (index, inst) in body[..limit].iter().enumerate() {
-                    match self.exec_cached(bus, inst, &block.other, block_pc) {
+                    match self.exec_cached(bus, inst, &block.other, block_pc, fast_data) {
                         Flow::Next => {}
                         Flow::Jump(target) => {
                             // Privileged returns still use the single-instruction executor.
@@ -572,6 +576,7 @@ impl Hart {
         let integer_loop = len != 0
             && matches!(tail, BlockTail::Direct { target, .. } if target == pc)
             && insts[..len].iter().all(CachedInst::is_integer);
+        let integer_mem = insts[..len].iter().any(CachedInst::is_memory);
         let body = if len <= INLINE_INSTS {
             BlockBody::Inline {
                 len: len as u8,
@@ -587,6 +592,7 @@ impl Hart {
             generation: self.cache_gen,
             body,
             integer_loop,
+            integer_mem,
             other,
             tail_pc,
             tail,

@@ -26,8 +26,15 @@ enum Op {
     Sll,
     Srl,
     Sra,
+    Lb,
+    Lbu,
+    Lh,
+    Lhu,
     Lw,
+    Lwu,
     Ld,
+    Sb,
+    Sh,
     Sw,
     Sd,
     Fence,
@@ -92,33 +99,38 @@ impl CachedInst {
                 (op, rd, rs1, rs2, 0)
             }
             Inst::Load {
-                op:
-                    LoadOp {
-                        size: 4,
-                        signed: true,
-                    },
+                op: LoadOp { size, signed },
                 rd,
                 rs1,
                 imm,
-            } => (Op::Lw, rd, rs1, 0, imm as i32),
-            Inst::Load {
-                op: LoadOp { size: 8, .. },
-                rd,
-                rs1,
-                imm,
-            } => (Op::Ld, rd, rs1, 0, imm as i32),
+            } => {
+                let op = match (size, signed) {
+                    (1, true) => Op::Lb,
+                    (1, false) => Op::Lbu,
+                    (2, true) => Op::Lh,
+                    (2, false) => Op::Lhu,
+                    (4, true) => Op::Lw,
+                    (4, false) => Op::Lwu,
+                    (8, _) => Op::Ld,
+                    _ => unreachable!("decoded load width"),
+                };
+                (op, rd, rs1, 0, imm as i32)
+            }
             Inst::Store {
-                size: 4,
+                size,
                 rs1,
                 rs2,
                 imm,
-            } => (Op::Sw, 0, rs1, rs2, imm as i32),
-            Inst::Store {
-                size: 8,
-                rs1,
-                rs2,
-                imm,
-            } => (Op::Sd, 0, rs1, rs2, imm as i32),
+            } => {
+                let op = match size {
+                    1 => Op::Sb,
+                    2 => Op::Sh,
+                    4 => Op::Sw,
+                    8 => Op::Sd,
+                    _ => unreachable!("decoded store width"),
+                };
+                (op, 0, rs1, rs2, imm as i32)
+            }
             Inst::Fence => (Op::Fence, 0, 0, 0, 0),
             _ => return Self::other(decoded, offset, other),
         };
@@ -139,7 +151,24 @@ impl CachedInst {
     }
 
     pub(super) fn is_integer(&self) -> bool {
-        !matches!(self.op, Op::Lw | Op::Ld | Op::Sw | Op::Sd | Op::Other)
+        !matches!(self.op, Op::Other) && !self.is_memory()
+    }
+
+    pub(super) fn is_memory(&self) -> bool {
+        matches!(
+            self.op,
+            Op::Lb
+                | Op::Lbu
+                | Op::Lh
+                | Op::Lhu
+                | Op::Lw
+                | Op::Lwu
+                | Op::Ld
+                | Op::Sb
+                | Op::Sh
+                | Op::Sw
+                | Op::Sd
+        )
     }
 
     #[inline(always)]
@@ -199,40 +228,25 @@ impl Hart {
         inst: &CachedInst,
         other: &[Decoded],
         block_pc: u64,
+        fast_data: bool,
     ) -> Flow {
         let regs = inst.regs as usize;
         let rd = (regs & 31) as u8;
         let rs1 = (regs >> 5) & 31;
         let rs2 = (regs >> 10) & 31;
-        let imm = inst.arg as i64 as u64;
+        let addr = || self.regs[rs1].wrapping_add(inst.arg as i64 as u64);
         match inst.op {
-            Op::Lw | Op::Ld => {
-                let addr = self.regs[rs1].wrapping_add(imm);
-                let word = matches!(inst.op, Op::Lw);
-                let value = match self.read_mem(bus, addr, if word { 4 } else { 8 }, Access::Load) {
-                    Ok(value) if word => value as i32 as i64 as u64,
-                    Ok(value) => value,
-                    Err(fault) => {
-                        return Flow::Trap {
-                            cause: fault.cause,
-                            tval: fault.tval,
-                        };
-                    }
-                };
-                self.set_reg(rd, value);
-                Flow::Next
-            }
-            Op::Sw | Op::Sd => {
-                let addr = self.regs[rs1].wrapping_add(imm);
-                let size = if matches!(inst.op, Op::Sw) { 4 } else { 8 };
-                match self.write_mem(bus, addr, size, self.regs[rs2], Access::Store) {
-                    Ok(()) => Flow::Next,
-                    Err(fault) => Flow::Trap {
-                        cause: fault.cause,
-                        tval: fault.tval,
-                    },
-                }
-            }
+            Op::Lb => self.load_cached::<1, true>(bus, addr(), rd, fast_data),
+            Op::Lbu => self.load_cached::<1, false>(bus, addr(), rd, fast_data),
+            Op::Lh => self.load_cached::<2, true>(bus, addr(), rd, fast_data),
+            Op::Lhu => self.load_cached::<2, false>(bus, addr(), rd, fast_data),
+            Op::Lw => self.load_cached::<4, true>(bus, addr(), rd, fast_data),
+            Op::Lwu => self.load_cached::<4, false>(bus, addr(), rd, fast_data),
+            Op::Ld => self.load_cached::<8, false>(bus, addr(), rd, fast_data),
+            Op::Sb => self.store_cached::<1>(bus, addr(), self.regs[rs2], fast_data),
+            Op::Sh => self.store_cached::<2>(bus, addr(), self.regs[rs2], fast_data),
+            Op::Sw => self.store_cached::<4>(bus, addr(), self.regs[rs2], fast_data),
+            Op::Sd => self.store_cached::<8>(bus, addr(), self.regs[rs2], fast_data),
             Op::Other => self.exec(
                 bus,
                 &other[inst.arg as usize],
@@ -242,6 +256,64 @@ impl Hart {
                 inst.exec_integer(&mut self.regs, block_pc, self.xlen_mask);
                 Flow::Next
             }
+        }
+    }
+
+    #[inline(always)]
+    fn load_cached<const SIZE: u8, const SIGNED: bool>(
+        &mut self,
+        bus: &mut impl Bus,
+        addr: u64,
+        rd: u8,
+        fast_data: bool,
+    ) -> Flow {
+        let addr = addr & self.xlen_mask;
+        let result = if fast_data && addr & (SIZE as u64 - 1) == 0 {
+            self.phys_read(bus, addr, SIZE)
+                .map_err(|_| super::Fault::access(Access::Load, addr))
+        } else {
+            self.read_mem_pa(bus, addr, SIZE, Access::Load)
+                .map(|(value, _)| value)
+        };
+        match result {
+            Ok(value) => {
+                let value = if SIGNED {
+                    let shift = (8 - SIZE) * 8;
+                    (((value << shift) as i64) >> shift) as u64
+                } else {
+                    value
+                };
+                self.set_reg(rd, value);
+                Flow::Next
+            }
+            Err(fault) => Flow::Trap {
+                cause: fault.cause,
+                tval: fault.tval,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn store_cached<const SIZE: u8>(
+        &mut self,
+        bus: &mut impl Bus,
+        addr: u64,
+        value: u64,
+        fast_data: bool,
+    ) -> Flow {
+        let addr = addr & self.xlen_mask;
+        let result = if fast_data && addr & (SIZE as u64 - 1) == 0 {
+            self.phys_write(bus, addr, SIZE, value)
+                .map_err(|_| super::Fault::access(Access::Store, addr))
+        } else {
+            self.write_mem(bus, addr, SIZE, value, Access::Store)
+        };
+        match result {
+            Ok(()) => Flow::Next,
+            Err(fault) => Flow::Trap {
+                cause: fault.cause,
+                tval: fault.tval,
+            },
         }
     }
 
