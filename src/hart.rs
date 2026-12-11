@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use crate::bus::Bus;
 use crate::config::Config;
 use crate::csr::{self, Csrs};
-use crate::decode::{Decoded, Inst, decode_with};
+use crate::decode::{BranchOp, Decoded, Inst, decode_with};
 
 /// Privilege mode (U=0, S=1, M=3, matching the MPP encoding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,10 +72,33 @@ struct Block {
     satp: u64,
     generation: u64,
     insts: Vec<Decoded>,
-    can_repeat: bool,
+    tail: BlockTail,
+    /// PC immediately after the last instruction, already wrapped to XLEN.
+    end_pc: u64,
     /// Physical pages the block's bytes came from, for
     /// self-modifying-code invalidation keyed by physical page.
     phys_pages: Vec<u64>,
+}
+
+/// Control transfers end a block. In particular, a direct jump's target
+/// and link address are known at decode time.
+enum BlockTail {
+    Fallthrough,
+    Direct {
+        rd: u8,
+        target: u64,
+    },
+    Indirect {
+        rd: u8,
+        rs1: u8,
+        imm: i64,
+    },
+    Branch {
+        op: BranchOp,
+        rs1: u8,
+        rs2: u8,
+        target: u64,
+    },
 }
 
 /// One RISC-V hardware thread.
@@ -242,7 +265,7 @@ impl Hart {
         cache: &mut [Option<Box<Block>>],
     ) -> RunResult {
         let mut done = 0;
-        while done < budget {
+        'blocks: while done < budget {
             let pending = self.csr.mie & self.csr.mip();
             if self.wfi || pending != 0 {
                 if pending == 0 {
@@ -295,54 +318,78 @@ impl Hart {
             }
             let block = entry.as_deref().expect("block present");
             let generation = self.cache_gen;
+            let has_tail = !matches!(block.tail, BlockTail::Fallthrough);
+            let block_steps = block.insts.len() as u64 + u64::from(has_tail);
             loop {
-                let limit = (block.insts.len() as u64).min(budget - done) as usize;
-                let mut insts = block.insts[..limit].iter();
+                let remaining = budget - done;
+                let limit = (block.insts.len() as u64).min(remaining) as usize;
                 let mut pc = block_pc;
-                let mut flow = Flow::Next;
-                for dec in insts.by_ref() {
-                    flow = self.exec(bus, dec, pc);
-                    match flow {
+                for (index, dec) in block.insts[..limit].iter().enumerate() {
+                    match self.exec(bus, dec, pc) {
                         Flow::Next => pc = pc.wrapping_add(dec.len as u64) & self.xlen_mask,
                         Flow::Jump(target) => {
-                            pc = target & self.xlen_mask;
-                            break;
+                            // Privileged returns still use the single-instruction executor.
+                            self.pc = target & self.xlen_mask;
+                            done += index as u64 + 1;
+                            continue 'blocks;
                         }
-                        Flow::Trap { .. } | Flow::Wfi => break,
-                    }
-                }
-                done += (limit - insts.len()) as u64;
-                self.pc = pc;
-                match flow {
-                    Flow::Jump(_)
-                        if block.can_repeat
-                            && pc == block_pc
-                            && self.cache_gen == generation
-                            && done < budget =>
-                    {
-                        // A branch/jump block cannot change interrupt eligibility.
-                        // Stores can still invalidate its decoded bytes.
-                        continue;
-                    }
-                    Flow::Next | Flow::Jump(_) => {}
-                    Flow::Wfi => {
-                        let pending = self.csr.mie & self.csr.mip();
-                        if pending == 0 {
-                            self.wfi = true;
-                            self.pc = pc.wrapping_add(4) & self.xlen_mask; // wfi is always 4 bytes here
-                            return self.finish(done, Some(Exit::Wfi));
+                        Flow::Wfi => {
+                            self.pc = pc.wrapping_add(4) & self.xlen_mask;
+                            done += index as u64 + 1;
+                            if self.csr.mie & self.csr.mip() == 0 {
+                                self.wfi = true;
+                                return self.finish(done, Some(Exit::Wfi));
+                            }
+                            continue 'blocks;
                         }
-                        // Wakeable: wfi is a nop; an enabled interrupt (if
-                        // MIE set) is taken at the top of the loop.
-                        self.pc = pc.wrapping_add(4) & self.xlen_mask;
-                    }
-                    Flow::Trap { cause, tval } => {
-                        if let Some(exit) = self.enter_trap(cause, tval, pc) {
-                            return self.finish(done, Some(exit));
+                        Flow::Trap { cause, tval } => {
+                            self.pc = pc;
+                            done += index as u64 + 1;
+                            if let Some(exit) = self.enter_trap(cause, tval, pc) {
+                                return self.finish(done, Some(exit));
+                            }
+                            continue 'blocks;
                         }
                     }
                 }
-                break;
+                if remaining < block_steps {
+                    self.pc = pc;
+                    return self.finish(budget, None);
+                }
+                done += block_steps;
+                self.pc = match block.tail {
+                    BlockTail::Fallthrough => block.end_pc,
+                    BlockTail::Direct { rd, target } => {
+                        self.set_reg(rd, block.end_pc);
+                        target
+                    }
+                    BlockTail::Indirect { rd, rs1, imm } => {
+                        let target = self.regs[rs1 as usize].wrapping_add(imm as u64) & !1;
+                        self.set_reg(rd, block.end_pc);
+                        target & self.xlen_mask
+                    }
+                    BlockTail::Branch {
+                        op,
+                        rs1,
+                        rs2,
+                        target,
+                    } => {
+                        if self.branch_taken(op, rs1, rs2) {
+                            target
+                        } else {
+                            block.end_pc
+                        }
+                    }
+                };
+                if self.pc != block_pc
+                    || !has_tail
+                    || self.cache_gen != generation
+                    || done == budget
+                {
+                    break;
+                }
+                // A branch/jump block cannot change interrupt eligibility.
+                // Stores can still invalidate its decoded bytes.
             }
         }
         self.finish(done, None)
@@ -393,6 +440,7 @@ impl Hart {
         let mut insts = Vec::with_capacity(16);
         let mut phys_pages: Vec<u64> = Vec::new();
         let mut cur = pc;
+        let mut tail = BlockTail::Fallthrough;
         loop {
             let (lo, pa) = match self.read_mem_pa(bus, cur, 2, Access::Fetch) {
                 Ok((v, pa)) => (v as u16, pa),
@@ -426,12 +474,30 @@ impl Hart {
             };
             match decode_with(lo, hi, &self.config) {
                 Some(dec) => {
-                    let ends = dec.inst.ends_block();
+                    let inst_pc = cur;
                     cur = cur.wrapping_add(dec.len as u64) & self.xlen_mask;
-                    insts.push(dec);
-                    if ends || insts.len() >= BLOCK_MAX {
-                        break;
-                    }
+                    let target = |off: i64| inst_pc.wrapping_add(off as u64) & self.xlen_mask;
+                    tail = match dec.inst {
+                        Inst::Jal { rd, off } => BlockTail::Direct {
+                            rd,
+                            target: target(off),
+                        },
+                        Inst::Jalr { rd, rs1, imm } => BlockTail::Indirect { rd, rs1, imm },
+                        Inst::Branch { op, rs1, rs2, off } => BlockTail::Branch {
+                            op,
+                            rs1,
+                            rs2,
+                            target: target(off),
+                        },
+                        _ => {
+                            insts.push(dec);
+                            if dec.inst.ends_block() || insts.len() >= BLOCK_MAX {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    break;
                 }
                 None => {
                     if insts.is_empty() {
@@ -446,17 +512,14 @@ impl Hart {
                 }
             }
         }
-        let can_repeat = matches!(
-            insts.last().map(|dec| dec.inst),
-            Some(Inst::Jal { .. } | Inst::Jalr { .. } | Inst::Branch { .. })
-        );
         Ok(Block {
             tag: pc,
             priv_mode: self.priv_mode,
             satp: self.csr.satp,
             generation: self.cache_gen,
             insts,
-            can_repeat,
+            tail,
+            end_pc: cur,
             phys_pages,
         })
     }

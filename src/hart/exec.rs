@@ -17,44 +17,8 @@ impl Hart {
                 self.set_reg(rd, pc.wrapping_add(imm));
                 Flow::Next
             }
-            Inst::Jal { rd, off } => {
-                self.set_reg(rd, pc.wrapping_add(dec.len as u64));
-                Flow::Jump(pc.wrapping_add(off as u64))
-            }
-            Inst::Jalr { rd, rs1, imm } => {
-                let target = self.regs[rs1 as usize].wrapping_add(imm as u64) & !0x1;
-                self.set_reg(rd, pc.wrapping_add(dec.len as u64));
-                Flow::Jump(target)
-            }
-            Inst::Branch { op, rs1, rs2, off } => {
-                let a = self.regs[rs1 as usize];
-                let b = self.regs[rs2 as usize];
-                // On RV32 registers hold zero-extended 32-bit
-                // values, so signed compares go through i32.
-                let taken = if self.is32 {
-                    match op {
-                        BranchOp::Eq => a == b,
-                        BranchOp::Ne => a != b,
-                        BranchOp::Lt => (a as u32 as i32) < (b as u32 as i32),
-                        BranchOp::Ge => (a as u32 as i32) >= (b as u32 as i32),
-                        BranchOp::Ltu => a < b,
-                        BranchOp::Geu => a >= b,
-                    }
-                } else {
-                    match op {
-                        BranchOp::Eq => a == b,
-                        BranchOp::Ne => a != b,
-                        BranchOp::Lt => (a as i64) < (b as i64),
-                        BranchOp::Ge => (a as i64) >= (b as i64),
-                        BranchOp::Ltu => a < b,
-                        BranchOp::Geu => a >= b,
-                    }
-                };
-                if taken {
-                    Flow::Jump(pc.wrapping_add(off as u64))
-                } else {
-                    Flow::Next
-                }
+            Inst::Jal { .. } | Inst::Jalr { .. } | Inst::Branch { .. } => {
+                unreachable!("control transfer is stored in the block tail")
             }
             Inst::Load { op, rd, rs1, imm } => {
                 let addr = self.regs[rs1 as usize].wrapping_add(imm as u64);
@@ -153,6 +117,33 @@ impl Hart {
             | Inst::Wfi => self.exec_cold(bus, dec),
             Inst::FpLoad { .. } | Inst::FpStore { .. } | Inst::Fp { .. } | Inst::FpFma { .. } => {
                 self.exec_fp(bus, dec)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn branch_taken(&self, op: BranchOp, rs1: u8, rs2: u8) -> bool {
+        let a = self.regs[rs1 as usize];
+        let b = self.regs[rs2 as usize];
+        // On RV32 registers hold zero-extended 32-bit
+        // values, so signed compares go through i32.
+        if self.is32 {
+            match op {
+                BranchOp::Eq => a == b,
+                BranchOp::Ne => a != b,
+                BranchOp::Lt => (a as u32 as i32) < (b as u32 as i32),
+                BranchOp::Ge => (a as u32 as i32) >= (b as u32 as i32),
+                BranchOp::Ltu => a < b,
+                BranchOp::Geu => a >= b,
+            }
+        } else {
+            match op {
+                BranchOp::Eq => a == b,
+                BranchOp::Ne => a != b,
+                BranchOp::Lt => (a as i64) < (b as i64),
+                BranchOp::Ge => (a as i64) >= (b as i64),
+                BranchOp::Ltu => a < b,
+                BranchOp::Geu => a >= b,
             }
         }
     }
