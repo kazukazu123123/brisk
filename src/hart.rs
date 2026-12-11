@@ -659,12 +659,15 @@ pub(crate) fn code_page_bit(page: u64) -> u64 {
 #[inline]
 pub(crate) fn ram_read(bus: &mut impl Bus, addr: u64, size: u8) -> Option<u64> {
     let (slice, base) = bus.ram()?;
-    let off = addr.checked_sub(base)? as usize;
-    let end = off.checked_add(size as usize)?;
-    let bytes = slice.get(off..end)?;
-    let mut buf = [0u8; 8];
-    buf[..size as usize].copy_from_slice(bytes);
-    Some(u64::from_le_bytes(buf))
+    let off = usize::try_from(addr.checked_sub(base)?).ok()?;
+    let bytes = slice.get(off..)?;
+    Some(match size {
+        1 => *bytes.first()? as u64,
+        2 => u16::from_le_bytes(*bytes.first_chunk()?) as u64,
+        4 => u32::from_le_bytes(*bytes.first_chunk()?) as u64,
+        8 => u64::from_le_bytes(*bytes.first_chunk()?),
+        _ => unreachable!("unsupported bus access size"),
+    })
 }
 
 #[inline]
@@ -672,17 +675,29 @@ pub(crate) fn ram_write(bus: &mut impl Bus, addr: u64, size: u8, value: u64) -> 
     let Some((slice, base)) = bus.ram() else {
         return false;
     };
-    let Some(off) = addr.checked_sub(base).map(|v| v as usize) else {
+    let Some(off) = addr
+        .checked_sub(base)
+        .and_then(|off| usize::try_from(off).ok())
+    else {
         return false;
     };
-    let Some(end) = off.checked_add(size as usize) else {
+    let Some(bytes) = slice.get_mut(off..) else {
         return false;
     };
-    let Some(bytes) = slice.get_mut(off..end) else {
-        return false;
-    };
-    bytes.copy_from_slice(&value.to_le_bytes()[..size as usize]);
-    true
+    match size {
+        1 => bytes.first_mut().map(|dst| *dst = value as u8),
+        2 => bytes
+            .first_chunk_mut()
+            .map(|dst| *dst = (value as u16).to_le_bytes()),
+        4 => bytes
+            .first_chunk_mut()
+            .map(|dst| *dst = (value as u32).to_le_bytes()),
+        8 => bytes
+            .first_chunk_mut()
+            .map(|dst| *dst = value.to_le_bytes()),
+        _ => unreachable!("unsupported bus access size"),
+    }
+    .is_some()
 }
 
 /// Highest-priority pending interrupt cause (spec order for M-mode:
