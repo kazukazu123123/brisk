@@ -66,8 +66,10 @@ impl CachedInst {
                     AluOp::Xor => Op::Xori,
                     AluOp::Or => Op::Ori,
                     AluOp::And => Op::Andi,
-                    AluOp::Sll if !is32 => Op::Slli,
-                    AluOp::Sll => return Self::other(decoded, offset, other),
+                    AluOp::Sll => {
+                        let count = if is32 { imm & 31 } else { imm };
+                        return Self::new(Op::Slli, offset, rd, rs1, 0, count as i32);
+                    }
                     AluOp::Srl if !is32 => Op::Srli,
                     AluOp::Sra if !is32 => Op::Srai,
                     _ => return Self::other(decoded, offset, other),
@@ -120,12 +122,56 @@ impl CachedInst {
             Inst::Fence => (Op::Fence, 0, 0, 0, 0),
             _ => return Self::other(decoded, offset, other),
         };
-        Self {
+        Self::new(op, offset, rd, rs1, rs2, arg)
+    }
+
+    fn new(op: Op, offset: u8, rd: u8, rs1: u8, rs2: u8, arg: i32) -> Self {
+        let mut inst = Self {
             op,
             offset,
             regs: (rd as u16) | ((rs1 as u16) << 5) | ((rs2 as u16) << 10),
             arg,
+        };
+        if rd == 0 && inst.is_integer() {
+            inst.op = Op::Fence;
         }
+        inst
+    }
+
+    pub(super) fn is_integer(&self) -> bool {
+        !matches!(self.op, Op::Lw | Op::Ld | Op::Sw | Op::Sd | Op::Other)
+    }
+
+    #[inline(always)]
+    fn exec_integer(&self, regs: &mut [u64; 32], block_pc: u64, mask: u64) {
+        let packed = self.regs as usize;
+        let rd = packed & 31;
+        let rs1 = (packed >> 5) & 31;
+        let rs2 = (packed >> 10) & 31;
+        let imm = self.arg as i64 as u64;
+        let result = match self.op {
+            Op::Lui => imm,
+            Op::Auipc => self.pc(block_pc, mask).wrapping_add(imm),
+            Op::Addi => regs[rs1].wrapping_add(imm),
+            Op::Xori => regs[rs1] ^ imm,
+            Op::Ori => regs[rs1] | imm,
+            Op::Andi => regs[rs1] & imm,
+            Op::Slli => regs[rs1].wrapping_shl(imm as u32),
+            Op::Srli => regs[rs1].wrapping_shr(imm as u32),
+            Op::Srai => (regs[rs1] as i64).wrapping_shr(imm as u32) as u64,
+            Op::Add => regs[rs1].wrapping_add(regs[rs2]),
+            Op::Sub => regs[rs1].wrapping_sub(regs[rs2]),
+            Op::Xor => regs[rs1] ^ regs[rs2],
+            Op::Or => regs[rs1] | regs[rs2],
+            Op::And => regs[rs1] & regs[rs2],
+            Op::Mul => regs[rs1].wrapping_mul(regs[rs2]),
+            Op::Sll => regs[rs1].wrapping_shl(regs[rs2] as u32),
+            Op::Srl => regs[rs1].wrapping_shr(regs[rs2] as u32),
+            Op::Sra => (regs[rs1] as i64).wrapping_shr(regs[rs2] as u32) as u64,
+            Op::Fence => return,
+            _ => unreachable!("register-only instruction"),
+        };
+        regs[rd] = result & mask;
     }
 
     fn other(decoded: Decoded, offset: u8, other: &mut Vec<Decoded>) -> Self {
@@ -159,29 +205,11 @@ impl Hart {
         let rs1 = (regs >> 5) & 31;
         let rs2 = (regs >> 10) & 31;
         let imm = inst.arg as i64 as u64;
-        let result = match inst.op {
-            Op::Lui => imm,
-            Op::Auipc => inst.pc(block_pc, self.xlen_mask).wrapping_add(imm),
-            Op::Addi => self.regs[rs1].wrapping_add(imm),
-            Op::Xori => self.regs[rs1] ^ imm,
-            Op::Ori => self.regs[rs1] | imm,
-            Op::Andi => self.regs[rs1] & imm,
-            Op::Slli => self.regs[rs1].wrapping_shl(imm as u32),
-            Op::Srli => self.regs[rs1].wrapping_shr(imm as u32),
-            Op::Srai => (self.regs[rs1] as i64).wrapping_shr(imm as u32) as u64,
-            Op::Add => self.regs[rs1].wrapping_add(self.regs[rs2]),
-            Op::Sub => self.regs[rs1].wrapping_sub(self.regs[rs2]),
-            Op::Xor => self.regs[rs1] ^ self.regs[rs2],
-            Op::Or => self.regs[rs1] | self.regs[rs2],
-            Op::And => self.regs[rs1] & self.regs[rs2],
-            Op::Mul => self.regs[rs1].wrapping_mul(self.regs[rs2]),
-            Op::Sll => self.regs[rs1].wrapping_shl(self.regs[rs2] as u32),
-            Op::Srl => self.regs[rs1].wrapping_shr(self.regs[rs2] as u32),
-            Op::Sra => (self.regs[rs1] as i64).wrapping_shr(self.regs[rs2] as u32) as u64,
+        match inst.op {
             Op::Lw | Op::Ld => {
                 let addr = self.regs[rs1].wrapping_add(imm);
                 let word = matches!(inst.op, Op::Lw);
-                match self.read_mem(bus, addr, if word { 4 } else { 8 }, Access::Load) {
+                let value = match self.read_mem(bus, addr, if word { 4 } else { 8 }, Access::Load) {
                     Ok(value) if word => value as i32 as i64 as u64,
                     Ok(value) => value,
                     Err(fault) => {
@@ -190,29 +218,49 @@ impl Hart {
                             tval: fault.tval,
                         };
                     }
-                }
+                };
+                self.set_reg(rd, value);
+                Flow::Next
             }
             Op::Sw | Op::Sd => {
                 let addr = self.regs[rs1].wrapping_add(imm);
                 let size = if matches!(inst.op, Op::Sw) { 4 } else { 8 };
-                return match self.write_mem(bus, addr, size, self.regs[rs2], Access::Store) {
+                match self.write_mem(bus, addr, size, self.regs[rs2], Access::Store) {
                     Ok(()) => Flow::Next,
                     Err(fault) => Flow::Trap {
                         cause: fault.cause,
                         tval: fault.tval,
                     },
-                };
+                }
             }
-            Op::Fence => return Flow::Next,
-            Op::Other => {
-                return self.exec(
-                    bus,
-                    &other[inst.arg as usize],
-                    inst.pc(block_pc, self.xlen_mask),
-                );
+            Op::Other => self.exec(
+                bus,
+                &other[inst.arg as usize],
+                inst.pc(block_pc, self.xlen_mask),
+            ),
+            _ => {
+                inst.exec_integer(&mut self.regs, block_pc, self.xlen_mask);
+                Flow::Next
             }
-        };
-        self.set_reg(rd, result);
-        Flow::Next
+        }
+    }
+
+    pub(super) fn repeat_integer_block<const RV32: bool>(
+        &mut self,
+        body: &[CachedInst],
+        pc: u64,
+        link_rd: u8,
+        link_pc: u64,
+        iterations: u64,
+    ) {
+        let mask = if RV32 { u32::MAX as u64 } else { u64::MAX };
+        for _ in 0..iterations {
+            for inst in body {
+                inst.exec_integer(&mut self.regs, pc, mask);
+            }
+            if link_rd != 0 {
+                self.regs[(link_rd & 31) as usize] = link_pc;
+            }
+        }
     }
 }

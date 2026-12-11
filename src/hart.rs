@@ -93,6 +93,7 @@ struct Block {
     satp: u64,
     generation: u64,
     body: BlockBody,
+    integer_loop: bool,
     other: Vec<Decoded>,
     tail_pc: u64,
     tail: BlockTail,
@@ -332,6 +333,28 @@ impl Hart {
             let has_tail = !matches!(block.tail, BlockTail::Fallthrough);
             let body = block.body.as_slice();
             let block_steps = body.len() as u64 + u64::from(has_tail);
+            if block.integer_loop
+                && let BlockTail::Direct { rd, .. } = block.tail
+            {
+                // Nothing in this loop can touch the bus, CSRs or cache, or
+                // change interrupt eligibility. Run only whole iterations.
+                let iterations = (budget - done) / block_steps;
+                if self.is32 {
+                    self.repeat_integer_block::<true>(body, block_pc, rd, block.end_pc, iterations);
+                } else {
+                    self.repeat_integer_block::<false>(
+                        body,
+                        block_pc,
+                        rd,
+                        block.end_pc,
+                        iterations,
+                    );
+                }
+                done += iterations * block_steps;
+                if done == budget {
+                    break;
+                }
+            }
             loop {
                 let remaining = budget - done;
                 let limit = (body.len() as u64).min(remaining) as usize;
@@ -546,6 +569,9 @@ impl Hart {
         if last_page != first_page {
             self.record_code_page(last_page);
         }
+        let integer_loop = len != 0
+            && matches!(tail, BlockTail::Direct { target, .. } if target == pc)
+            && insts[..len].iter().all(CachedInst::is_integer);
         let body = if len <= INLINE_INSTS {
             BlockBody::Inline {
                 len: len as u8,
@@ -560,6 +586,7 @@ impl Hart {
             satp: self.csr.satp,
             generation: self.cache_gen,
             body,
+            integer_loop,
             other,
             tail_pc,
             tail,
