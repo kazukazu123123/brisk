@@ -399,79 +399,85 @@ impl Hart {
         self.phys_write(bus, pa, size, value).map_err(|_| ())
     }
 
-    /// PMP check over the byte range [pa, pa+size). Per byte, the
-    /// lowest-numbered matching entry decides: unlocked entries do
-    /// not restrict M-mode; locked entries restrict everyone. No
-    /// matching entry allows M and denies S/U.
+    /// PMP permissions are constant within an aligned 4-byte word.
+    /// Preserve the byte-wise lowest-entry priority across PMP boundaries.
+    #[inline]
     fn pmp_allowed(&self, pa: u64, size: u8, access: Access, priv_mode: Priv) -> bool {
         if self.csr.pmpcfg == [0, 0] {
-            // Fast path (also the reset state): no entries at all.
             return priv_mode == Priv::M;
         }
         let bits = access.pmp_bits();
-        for off in 0..size as u64 {
-            let addr = pa.wrapping_add(off);
-            let mut decision = None;
-            for i in 0..16 {
-                if self.pmp_matches(i, addr) {
-                    decision = Some(self.csr.pmp_cfg_byte(i));
-                    break;
-                }
-            }
-            match decision {
-                None => {
-                    if priv_mode != Priv::M {
-                        return false;
-                    }
-                }
-                Some(cfg) => {
-                    if priv_mode == Priv::M && cfg & 0x80 == 0 {
-                        continue; // unlocked entries don't restrict M
-                    }
-                    if cfg & bits != bits {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    /// Whether PMP entry `i` matches byte address `addr`.
-    /// Granularity is 4 bytes (G=0), so NA4 is supported.
-    fn pmp_matches(&self, i: usize, addr: u64) -> bool {
-        let cfg = self.csr.pmp_cfg_byte(i);
-        // pmpaddr holds addr>>2: 54 bits on RV64, 30 on RV32.
         let addr_mask = if self.is32 {
             (1u64 << 30) - 1
         } else {
             (1u64 << 54) - 1
         };
+        let first = self.csr.pmpcfg[0] as u8;
+        let last = pa.wrapping_add(size as u64 - 1);
+        // Firmware commonly uses the first entry to cover all RAM.
+        // When that entry contains the entire access, lower-priority
+        // entries cannot affect the result.
+        if last >= pa
+            && let Some((start, end)) = self.pmp_range(0, first, addr_mask)
+            && pa >= start
+            && last <= end
+        {
+            return pmp_permits(first, bits, priv_mode);
+        }
+        self.pmp_allowed_by_word(pa, size, bits, priv_mode, addr_mask)
+    }
+
+    #[inline(never)]
+    fn pmp_allowed_by_word(
+        &self,
+        pa: u64,
+        size: u8,
+        bits: u8,
+        priv_mode: Priv,
+        addr_mask: u64,
+    ) -> bool {
+        let mut offset = 0;
+        while offset < size as u64 {
+            let addr = pa.wrapping_add(offset);
+            let entry = (0..16).find_map(|i| {
+                let cfg = self.csr.pmp_cfg_byte(i);
+                let (start, end) = self.pmp_range(i, cfg, addr_mask)?;
+                (start <= addr && addr <= end).then_some(cfg)
+            });
+            if !entry.map_or(priv_mode == Priv::M, |cfg| {
+                pmp_permits(cfg, bits, priv_mode)
+            }) {
+                return false;
+            }
+            offset += 4 - (addr & 3);
+        }
+        true
+    }
+
+    /// Inclusive range of an enabled PMP entry. Bounds are byte addresses.
+    #[inline]
+    fn pmp_range(&self, i: usize, cfg: u8, addr_mask: u64) -> Option<(u64, u64)> {
         let pmpaddr = self.csr.pmpaddr[i] & addr_mask;
-        match (cfg >> 3) & 0x3 {
-            0 => false, // OFF
+        match (cfg >> 3) & 3 {
+            0 => None,
             1 => {
-                // TOR: [pmpaddr[i-1]<<2, pmpaddr[i]<<2)
-                let lo = if i == 0 {
+                let start = if i == 0 {
                     0
                 } else {
                     (self.csr.pmpaddr[i - 1] & addr_mask) << 2
                 };
-                let hi = pmpaddr << 2;
-                addr >= lo && addr < hi
+                let end = pmpaddr << 2;
+                (start < end).then(|| (start, end - 1))
             }
-            2 => addr >> 2 == pmpaddr, // NA4: 4-byte region
+            2 => Some((pmpaddr << 2, (pmpaddr << 2) | 3)),
             _ => {
-                // NAPOT: region size 2^(t+3) where t is the number
-                // of trailing ones in pmpaddr; compare addr>>2 above
-                // the low t+1 bits. A (nearly) all-ones pmpaddr
-                // covers the whole physical address space.
-                let t = pmpaddr.trailing_ones();
-                if t >= if self.is32 { 30 } else { 53 } {
-                    return true;
+                let trailing = pmpaddr.trailing_ones();
+                if trailing >= if self.is32 { 30 } else { 53 } {
+                    return Some((0, u64::MAX));
                 }
-                let mask = !0u64 << (t + 1);
-                (addr >> 2) & mask == pmpaddr & mask
+                let mask = (1u64 << (trailing + 3)) - 1;
+                let start = (pmpaddr << 2) & !mask;
+                Some((start, start | mask))
             }
         }
     }
@@ -524,6 +530,11 @@ impl Hart {
         }
         result
     }
+}
+
+#[inline]
+fn pmp_permits(cfg: u8, bits: u8, priv_mode: Priv) -> bool {
+    (priv_mode == Priv::M && cfg & 0x80 == 0) || cfg & bits == bits
 }
 
 /// Physical address from a leaf PPN and the VA offset bits below
