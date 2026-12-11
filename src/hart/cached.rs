@@ -44,6 +44,13 @@ pub(super) struct CachedInst {
 }
 
 impl CachedInst {
+    pub(super) const EMPTY: Self = Self {
+        op: Op::Fence,
+        offset: 0,
+        regs: 0,
+        arg: 0,
+    };
+
     pub(super) fn lower(
         decoded: Decoded,
         offset: u8,

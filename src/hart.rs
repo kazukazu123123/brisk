@@ -61,6 +61,25 @@ pub struct RunResult {
 
 const CACHE_SLOTS: usize = 8192;
 const BLOCK_MAX: usize = 32;
+const INLINE_INSTS: usize = 4;
+type BlockCache = [Option<Box<Block>>; CACHE_SLOTS];
+
+enum BlockBody {
+    Inline {
+        len: u8,
+        insts: [CachedInst; INLINE_INSTS],
+    },
+    Heap(Box<[CachedInst]>),
+}
+
+impl BlockBody {
+    fn as_slice(&self) -> &[CachedInst] {
+        match self {
+            Self::Inline { len, insts } => &insts[..*len as usize],
+            Self::Heap(insts) => insts,
+        }
+    }
+}
 
 struct Block {
     /// Virtual pc the block was decoded at. The cache tag also
@@ -73,15 +92,12 @@ struct Block {
     priv_mode: Priv,
     satp: u64,
     generation: u64,
-    insts: Vec<CachedInst>,
+    body: BlockBody,
     other: Vec<Decoded>,
     tail_pc: u64,
     tail: BlockTail,
     /// PC immediately after the last instruction, already wrapped to XLEN.
     end_pc: u64,
-    /// Physical pages the block's bytes came from, for
-    /// self-modifying-code invalidation keyed by physical page.
-    phys_pages: Vec<u64>,
 }
 
 /// Control transfers end a block. In particular, a direct jump's target
@@ -138,7 +154,7 @@ pub struct Hart {
     /// Total instructions executed since construction/reset.
     pub steps_total: u64,
     /// Decoded-block cache, borrowed separately from architectural state in run.
-    cache: Vec<Option<Box<Block>>>,
+    cache: Option<Box<BlockCache>>,
     /// Physical pages containing cached blocks.
     code_pages: HashSet<u64>,
     /// One-bit-per-page Bloom filter over `code_pages`, so the
@@ -191,7 +207,7 @@ impl Hart {
             wfi: false,
             halted: false,
             steps_total: 0,
-            cache: (0..CACHE_SLOTS).map(|_| None).collect(),
+            cache: Some(Self::empty_cache()),
             code_pages: HashSet::new(),
             code_page_bloom: 0,
             cache_gen: 0,
@@ -234,8 +250,16 @@ impl Hart {
         self.code_page_bloom = 0;
     }
 
+    fn empty_cache() -> Box<BlockCache> {
+        let entries: Box<[_]> = (0..CACHE_SLOTS).map(|_| None).collect();
+        entries
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("fixed cache length"))
+    }
+
     fn slot(pc: u64) -> usize {
-        ((pc >> 1) as usize) & (CACHE_SLOTS - 1)
+        let halfword = pc >> 1;
+        ((halfword ^ (halfword >> CACHE_SLOTS.ilog2())) as usize) & (CACHE_SLOTS - 1)
     }
 
     /// Execute up to `budget` instructions. Stops early on `wfi` with no
@@ -250,24 +274,18 @@ impl Hart {
         }
         // Move the table once so execution can borrow blocks without taking
         // them out of their slots. Invalidation only changes the generation.
-        let mut cache = std::mem::take(&mut self.cache);
-        // If a host Bus panicked during the previous run, its table was dropped
-        // during unwinding. Rebuild it before executing again.
-        if cache.is_empty() {
+        // An unwinding host Bus drops this table. A subsequent run can
+        // safely start with a new table and fresh code-page tracking.
+        let mut cache = self.cache.take().unwrap_or_else(|| {
             self.invalidate_cache();
-            cache.resize_with(CACHE_SLOTS, || None);
-        }
+            Self::empty_cache()
+        });
         let result = self.run_cached(bus, budget, &mut cache);
-        self.cache = cache;
+        self.cache = Some(cache);
         result
     }
 
-    fn run_cached(
-        &mut self,
-        bus: &mut impl Bus,
-        budget: u64,
-        cache: &mut [Option<Box<Block>>],
-    ) -> RunResult {
+    fn run_cached(&mut self, bus: &mut impl Bus, budget: u64, cache: &mut BlockCache) -> RunResult {
         let mut done = 0;
         'blocks: while done < budget {
             let pending = self.csr.mie & self.csr.mip();
@@ -298,18 +316,7 @@ impl Hart {
                 && b.generation == self.cache_gen)
             {
                 match self.decode_block(bus, block_pc) {
-                    Ok(block) => {
-                        // Bound code_pages growth across runs. This also makes
-                        // the new block decode again the next time it is used.
-                        if self.code_pages.len() > 16_384 {
-                            self.invalidate_cache();
-                        }
-                        for page in &block.phys_pages {
-                            self.code_pages.insert(*page);
-                            self.code_page_bloom |= code_page_bit(*page);
-                        }
-                        *entry = Some(Box::new(block));
-                    }
+                    Ok(block) => *entry = Some(Box::new(block)),
                     Err((cause, tval)) => {
                         // Count the faulting fetch like an execution-time trap.
                         done += 1;
@@ -323,11 +330,12 @@ impl Hart {
             let block = entry.as_deref().expect("block present");
             let generation = self.cache_gen;
             let has_tail = !matches!(block.tail, BlockTail::Fallthrough);
-            let block_steps = block.insts.len() as u64 + u64::from(has_tail);
+            let body = block.body.as_slice();
+            let block_steps = body.len() as u64 + u64::from(has_tail);
             loop {
                 let remaining = budget - done;
-                let limit = (block.insts.len() as u64).min(remaining) as usize;
-                for (index, inst) in block.insts[..limit].iter().enumerate() {
+                let limit = (body.len() as u64).min(remaining) as usize;
+                for (index, inst) in body[..limit].iter().enumerate() {
                     match self.exec_cached(bus, inst, &block.other, block_pc) {
                         Flow::Next => {}
                         Flow::Jump(target) => {
@@ -358,8 +366,7 @@ impl Hart {
                     }
                 }
                 if remaining < block_steps {
-                    self.pc = block
-                        .insts
+                    self.pc = body
                         .get(limit)
                         .map_or(block.tail_pc, |inst| inst.pc(block_pc, self.xlen_mask));
                     return self.finish(budget, None);
@@ -445,9 +452,18 @@ impl Hart {
     /// reached.
     #[cold]
     fn decode_block(&mut self, bus: &mut impl Bus, pc: u64) -> Result<Block, (u64, u64)> {
-        let mut insts = Vec::with_capacity(16);
+        let mut insts = [CachedInst::EMPTY; BLOCK_MAX];
+        let mut len = 0;
         let mut other = Vec::new();
-        let mut phys_pages: Vec<u64> = Vec::new();
+        // At most 32 four-byte instructions span at most two virtual
+        // pages. Each page keeps its translation throughout the fetch.
+        let mut first_page = None;
+        let mut last_page = 0;
+        let mut record = |pa: u64| {
+            let page = pa >> 12;
+            first_page.get_or_insert(page);
+            last_page = page;
+        };
         let mut cur = pc;
         let mut tail = BlockTail::Fallthrough;
         let mut tail_pc = pc;
@@ -455,25 +471,21 @@ impl Hart {
             let (lo, pa) = match self.read_mem_pa(bus, cur, 2, Access::Fetch) {
                 Ok((v, pa)) => (v as u16, pa),
                 Err(f) => {
-                    if insts.is_empty() {
+                    if len == 0 {
                         return Err((f.cause, f.tval));
                     }
                     break;
                 }
             };
-            if !phys_pages.contains(&(pa >> 12)) {
-                phys_pages.push(pa >> 12);
-            }
+            record(pa);
             let hi = if lo & 0x3 == 0x3 {
                 match self.read_mem_pa(bus, cur.wrapping_add(2), 2, Access::Fetch) {
                     Ok((v, pa)) => {
-                        if !phys_pages.contains(&(pa >> 12)) {
-                            phys_pages.push(pa >> 12);
-                        }
+                        record(pa);
                         v as u16
                     }
                     Err(f) => {
-                        if insts.is_empty() {
+                        if len == 0 {
                             return Err((f.cause, f.tval));
                         }
                         break;
@@ -501,8 +513,9 @@ impl Hart {
                         },
                         _ => {
                             let offset = inst_pc.wrapping_sub(pc) as u8;
-                            insts.push(CachedInst::lower(dec, offset, self.is32, &mut other));
-                            if dec.inst.ends_block() || insts.len() >= BLOCK_MAX {
+                            insts[len] = CachedInst::lower(dec, offset, self.is32, &mut other);
+                            len += 1;
+                            if dec.inst.ends_block() || len == BLOCK_MAX {
                                 break;
                             }
                             continue;
@@ -512,7 +525,7 @@ impl Hart {
                     break;
                 }
                 None => {
-                    if insts.is_empty() {
+                    if len == 0 {
                         let raw = if lo & 0x3 == 0x3 {
                             (hi as u32) << 16 | lo as u32
                         } else {
@@ -524,18 +537,39 @@ impl Hart {
                 }
             }
         }
+        // Bound tracking for a guest executing from ever-new pages.
+        if self.code_pages.len() > 16_384 {
+            self.invalidate_cache();
+        }
+        let first_page = first_page.expect("successful block has a fetched page");
+        self.record_code_page(first_page);
+        if last_page != first_page {
+            self.record_code_page(last_page);
+        }
+        let body = if len <= INLINE_INSTS {
+            BlockBody::Inline {
+                len: len as u8,
+                insts: insts[..INLINE_INSTS].try_into().unwrap(),
+            }
+        } else {
+            BlockBody::Heap(insts[..len].into())
+        };
         Ok(Block {
             tag: pc,
             priv_mode: self.priv_mode,
             satp: self.csr.satp,
             generation: self.cache_gen,
-            insts,
+            body,
             other,
             tail_pc,
             tail,
             end_pc: cur,
-            phys_pages,
         })
+    }
+
+    fn record_code_page(&mut self, page: u64) {
+        self.code_pages.insert(page);
+        self.code_page_bloom |= code_page_bit(page);
     }
 
     /// Enter a trap, delegating to S-mode when the config enables S,
