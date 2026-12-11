@@ -252,6 +252,7 @@ impl Hart {
         other: &[Decoded],
         block_pc: u64,
         fast_data: bool,
+        mask: u64,
     ) -> Flow {
         let regs = inst.regs as usize;
         let rd = (regs & 31) as u8;
@@ -259,22 +260,22 @@ impl Hart {
         let rs2 = (regs >> 10) & 31;
         let addr = || self.regs[rs1].wrapping_add(inst.arg as i64 as u64);
         match inst.op {
-            Op::Lb => self.load_cached::<1, true>(bus, addr(), rd, fast_data),
-            Op::Lbu => self.load_cached::<1, false>(bus, addr(), rd, fast_data),
-            Op::Lh => self.load_cached::<2, true>(bus, addr(), rd, fast_data),
-            Op::Lhu => self.load_cached::<2, false>(bus, addr(), rd, fast_data),
-            Op::Lw => self.load_cached::<4, true>(bus, addr(), rd, fast_data),
-            Op::Lwu => self.load_cached::<4, false>(bus, addr(), rd, fast_data),
-            Op::Ld => self.load_cached::<8, false>(bus, addr(), rd, fast_data),
-            Op::Sb => self.store_cached::<1>(bus, addr(), self.regs[rs2], fast_data),
-            Op::Sh => self.store_cached::<2>(bus, addr(), self.regs[rs2], fast_data),
-            Op::Sw => self.store_cached::<4>(bus, addr(), self.regs[rs2], fast_data),
-            Op::Sd => self.store_cached::<8>(bus, addr(), self.regs[rs2], fast_data),
+            Op::Lb => self.load_cached::<1, true>(bus, addr(), rd, fast_data, mask),
+            Op::Lbu => self.load_cached::<1, false>(bus, addr(), rd, fast_data, mask),
+            Op::Lh => self.load_cached::<2, true>(bus, addr(), rd, fast_data, mask),
+            Op::Lhu => self.load_cached::<2, false>(bus, addr(), rd, fast_data, mask),
+            Op::Lw => self.load_cached::<4, true>(bus, addr(), rd, fast_data, mask),
+            Op::Lwu => self.load_cached::<4, false>(bus, addr(), rd, fast_data, mask),
+            Op::Ld => self.load_cached::<8, false>(bus, addr(), rd, fast_data, mask),
+            Op::Sb => self.store_cached::<1>(bus, addr(), self.regs[rs2], fast_data, mask),
+            Op::Sh => self.store_cached::<2>(bus, addr(), self.regs[rs2], fast_data, mask),
+            Op::Sw => self.store_cached::<4>(bus, addr(), self.regs[rs2], fast_data, mask),
+            Op::Sd => self.store_cached::<8>(bus, addr(), self.regs[rs2], fast_data, mask),
             Op::Fp => self.exec_fp(bus, &other[inst.arg as usize]),
             Op::PrivilegedOrAtomic => self.exec_cold(bus, &other[inst.arg as usize]),
-            Op::Other => self.exec(&other[inst.arg as usize], inst.pc(block_pc, self.xlen_mask)),
+            Op::Other => self.exec(&other[inst.arg as usize], inst.pc(block_pc, mask)),
             _ => {
-                inst.exec_integer(&mut self.regs, block_pc, self.xlen_mask);
+                inst.exec_integer(&mut self.regs, block_pc, mask);
                 Flow::Next
             }
         }
@@ -287,8 +288,9 @@ impl Hart {
         addr: u64,
         rd: u8,
         fast_data: bool,
+        mask: u64,
     ) -> Flow {
-        let addr = addr & self.xlen_mask;
+        let addr = addr & mask;
         let result = if fast_data && addr & (SIZE as u64 - 1) == 0 {
             self.phys_read(bus, addr, SIZE)
                 .map_err(|_| super::Fault::access(Access::Load, addr))
@@ -304,7 +306,9 @@ impl Hart {
                 } else {
                     value
                 };
-                self.set_reg(rd, value);
+                if rd != 0 {
+                    self.regs[(rd & 31) as usize] = value & mask;
+                }
                 Flow::Next
             }
             Err(fault) => Flow::Trap {
@@ -321,8 +325,9 @@ impl Hart {
         addr: u64,
         value: u64,
         fast_data: bool,
+        mask: u64,
     ) -> Flow {
-        let addr = addr & self.xlen_mask;
+        let addr = addr & mask;
         let result = if fast_data && addr & (SIZE as u64 - 1) == 0 {
             self.phys_write(bus, addr, SIZE, value)
                 .map_err(|_| super::Fault::access(Access::Store, addr))

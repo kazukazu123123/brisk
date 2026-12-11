@@ -284,12 +284,22 @@ impl Hart {
             self.invalidate_cache();
             Self::empty_cache()
         });
-        let result = self.run_cached(bus, budget, &mut cache);
+        let result = if self.is32 {
+            self.run_cached::<true, _>(bus, budget, &mut cache)
+        } else {
+            self.run_cached::<false, _>(bus, budget, &mut cache)
+        };
         self.cache = Some(cache);
         result
     }
 
-    fn run_cached(&mut self, bus: &mut impl Bus, budget: u64, cache: &mut BlockCache) -> RunResult {
+    fn run_cached<const RV32: bool, B: Bus>(
+        &mut self,
+        bus: &mut B,
+        budget: u64,
+        cache: &mut BlockCache,
+    ) -> RunResult {
+        let mask = if RV32 { u32::MAX as u64 } else { u64::MAX };
         let mut done = 0;
         let mut poll_interrupts = true;
         let mut next_trace_probe = 0;
@@ -348,17 +358,7 @@ impl Hart {
                 // Nothing in this loop can touch the bus, CSRs or cache, or
                 // change interrupt eligibility. Run only whole iterations.
                 let iterations = (budget - done) / block_steps;
-                if self.is32 {
-                    self.repeat_integer_block::<true>(body, block_pc, rd, block.end_pc, iterations);
-                } else {
-                    self.repeat_integer_block::<false>(
-                        body,
-                        block_pc,
-                        rd,
-                        block.end_pc,
-                        iterations,
-                    );
-                }
+                self.repeat_integer_block::<RV32>(body, block_pc, rd, block.end_pc, iterations);
                 done += iterations * block_steps;
                 if done == budget {
                     break;
@@ -370,11 +370,7 @@ impl Hart {
                 next_trace_probe = done.saturating_add(256);
                 if let Some((trace, steps)) = self.find_integer_trace(cache, block_pc) {
                     let iterations = (budget - done) / steps;
-                    if self.is32 {
-                        self.repeat_integer_trace::<true>(&trace, iterations);
-                    } else {
-                        self.repeat_integer_trace::<false>(&trace, iterations);
-                    }
+                    self.repeat_integer_trace::<RV32>(&trace, iterations);
                     done += iterations * steps;
                     if done == budget {
                         break;
@@ -388,18 +384,17 @@ impl Hart {
                 let remaining = budget - done;
                 let limit = (body.len() as u64).min(remaining) as usize;
                 for (index, inst) in body[..limit].iter().enumerate() {
-                    match self.exec_cached(bus, inst, &block.other, block_pc, fast_data) {
+                    match self.exec_cached(bus, inst, &block.other, block_pc, fast_data, mask) {
                         Flow::Next => {}
                         Flow::Jump(target) => {
                             // Privileged returns still use the single-instruction executor.
-                            self.pc = target & self.xlen_mask;
+                            self.pc = target & mask;
                             done += index as u64 + 1;
                             poll_interrupts = true;
                             continue 'blocks;
                         }
                         Flow::Wfi => {
-                            self.pc =
-                                inst.pc(block_pc, self.xlen_mask).wrapping_add(4) & self.xlen_mask;
+                            self.pc = inst.pc(block_pc, mask).wrapping_add(4) & mask;
                             done += index as u64 + 1;
                             if self.csr.mie & self.csr.mip() == 0 {
                                 self.wfi = true;
@@ -409,7 +404,7 @@ impl Hart {
                             continue 'blocks;
                         }
                         Flow::Trap { cause, tval } => {
-                            let pc = inst.pc(block_pc, self.xlen_mask);
+                            let pc = inst.pc(block_pc, mask);
                             self.pc = pc;
                             done += index as u64 + 1;
                             if let Some(exit) = self.enter_trap(cause, tval, pc) {
@@ -423,7 +418,7 @@ impl Hart {
                 if remaining < block_steps {
                     self.pc = body
                         .get(limit)
-                        .map_or(block.tail_pc, |inst| inst.pc(block_pc, self.xlen_mask));
+                        .map_or(block.tail_pc, |inst| inst.pc(block_pc, mask));
                     return self.finish(budget, None);
                 }
                 done += block_steps;
@@ -436,7 +431,7 @@ impl Hart {
                     BlockTail::Indirect { rd, rs1, imm } => {
                         let target = self.regs[rs1 as usize].wrapping_add(imm as u64) & !1;
                         self.set_reg(rd, block.end_pc);
-                        target & self.xlen_mask
+                        target & mask
                     }
                     BlockTail::Branch {
                         op,
