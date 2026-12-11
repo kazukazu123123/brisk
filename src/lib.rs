@@ -17,6 +17,6 @@ pub mod decode;
 pub mod float;
 pub mod hart;
 
-pub use bus::{Bus, BusError};
+pub use bus::{AtomicOp, Bus, BusError, MemOrder};
 pub use config::{Config, Xlen};
 pub use hart::{Exit, Hart, Priv, RunResult};

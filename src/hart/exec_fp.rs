@@ -66,7 +66,6 @@ impl Hart {
         }
     }
 
-    #[inline(never)]
     pub(crate) fn exec_fp(&mut self, bus: &mut impl Bus, dec: &Decoded) -> Flow {
         if self.fs_off() {
             return Flow::Trap {
@@ -147,7 +146,6 @@ impl Hart {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
     fn exec_op_fp(
         &mut self,
         op: FpOp,

@@ -11,16 +11,16 @@
 //! up by M-mode).
 //!
 //! The TLB is a 64-entry direct-mapped cache keyed by (VPN, ASID)
-//! storing the resolved physical 4 KiB page and leaf flags. Permission checks
+//! storing the leaf PPN, level and flags. Permission checks
 //! (privilege, SUM, MXR, U bit) are re-evaluated from the cached
 //! flags on every access, and PMP is checked on the final physical
 //! address every time, so only the page-table walk is cached. The
 //! G bit is ignored: `sfence.vma` and `satp` writes flush the whole
 //! TLB (and the decoded-block cache), which is always correct.
 //! A/D bits are updated in hardware during the walk; a TLB hit
-//! for a store whose cached flags lack D re-walks.
+//! whose cached flags lack A (or D for a store) re-walks.
 
-use crate::bus::{Bus, BusError};
+use crate::bus::{AtomicOp, Bus, BusError, MemOrder};
 use crate::csr;
 use crate::hart::{Hart, Priv, code_page_bit, ram_read, ram_write};
 
@@ -104,17 +104,13 @@ const PTE_D: u64 = 1 << 7;
 
 #[derive(Clone, Copy)]
 pub(crate) struct TlbEntry {
-    tag: u64,
-    pa_page: u64,
+    vpn: u64,
+    asid: u64,
+    ppn: u64,
+    /// Page offset width in bits (12 for 4K pages; 21/30 for Sv39
+    /// superpages, 22 for an Sv32 megapage).
+    shift: u8,
     flags: u64,
-}
-
-impl TlbEntry {
-    pub(super) const EMPTY: Self = Self {
-        tag: u64::MAX,
-        pa_page: 0,
-        flags: 0,
-    };
 }
 
 pub(crate) const TLB_ENTRIES: usize = 64;
@@ -151,7 +147,7 @@ impl Hart {
     }
 
     pub(crate) fn flush_tlb(&mut self) {
-        self.tlb = [TlbEntry::EMPTY; TLB_ENTRIES];
+        self.tlb = [None; TLB_ENTRIES];
     }
 
     /// Translate `va` for an access of `size` bytes at effective
@@ -192,22 +188,19 @@ impl Hart {
         };
         let vpn = va >> 12;
         let idx = ((vpn ^ asid) as usize) & (TLB_ENTRIES - 1);
-        // The low 27 bits encode the VPN of a canonical Sv39 address;
-        // all higher VPN bits are fixed by its sign bit. Sv32 fits in 20
-        // bits. XOR the ASID above those bits to form a collision-free tag.
-        let tag = vpn ^ (asid << 27);
-        let entry = self.tlb[idx];
-        let pa = if entry.tag == tag {
-            if !self.pte_permits(entry.flags, access, eff) {
-                return Err(Fault::page(access, va));
+        let pa = match self.tlb[idx] {
+            Some(e) if e.vpn == vpn && e.asid == asid => {
+                if !self.pte_permits(e.flags, access, eff) {
+                    return Err(Fault::page(access, va));
+                }
+                if e.flags & PTE_A == 0 || (access.is_store() && e.flags & PTE_D == 0) {
+                    // Cached flags lack A/D: re-walk to update them.
+                    self.walk(bus, va, access, eff, asid, idx)?
+                } else {
+                    compose_pa(e.ppn, e.shift, va)
+                }
             }
-            if access.is_store() && entry.flags & PTE_D == 0 {
-                self.walk(bus, va, access, eff, tag, idx)?
-            } else {
-                entry.pa_page | (va & 0xfff)
-            }
-        } else {
-            self.walk(bus, va, access, eff, tag, idx)?
+            _ => self.walk(bus, va, access, eff, asid, idx)?,
         };
         if self.pmp_allowed(pa, size, access, eff) {
             Ok(pa)
@@ -257,7 +250,7 @@ impl Hart {
         let (r, w, x) = (flags & PTE_R != 0, flags & PTE_W != 0, flags & PTE_X != 0);
         match access {
             Access::Fetch => x,
-            Access::Load => r || (x && self.csr.mstatus & csr::MSTATUS_MXR != 0),
+            Access::Load => r || (x && eff == Priv::S && self.csr.mstatus & csr::MSTATUS_MXR != 0),
             Access::Store | Access::Sc => w,
             Access::Lr => r,
             Access::Amo => r && w,
@@ -270,19 +263,17 @@ impl Hart {
     /// the caller's job). Page-table accesses are S-mode accesses
     /// for PMP; PMP or bus failure during the walk is a page fault
     /// of the original access, per spec.
-    #[cold]
-    #[inline(never)]
     fn walk(
         &mut self,
         bus: &mut impl Bus,
         va: u64,
         access: Access,
         eff: Priv,
-        tag: u64,
+        asid: u64,
         tlb_idx: usize,
     ) -> Result<u64, Fault> {
         if self.is32 {
-            return self.walk_sv32(bus, va, access, eff, tag, tlb_idx);
+            return self.walk_sv32(bus, va, access, eff, asid, tlb_idx);
         }
         let mut table_pa = (self.csr.satp & ((1u64 << 44) - 1)) << 12;
         for level in (0..=2u8).rev() {
@@ -316,16 +307,18 @@ impl Hart {
             let want = PTE_A | if access.is_store() { PTE_D } else { 0 };
             let flags = pte & 0xff | want;
             if pte & want != want {
-                self.walk_write(bus, pte_pa, 8, pte | want)
+                self.walk_set_ad(bus, pte_pa, 8, want)
                     .map_err(|()| Fault::page(access, va))?;
             }
-            let pa = compose_pa(ppn, 12 + 9 * level, va);
-            self.tlb[tlb_idx] = TlbEntry {
-                tag,
-                pa_page: pa & !0xfff,
+            let shift = 12 + 9 * level;
+            self.tlb[tlb_idx] = Some(TlbEntry {
+                vpn: va >> 12,
+                asid,
+                ppn,
+                shift,
                 flags,
-            };
-            return Ok(pa);
+            });
+            return Ok(compose_pa(ppn, shift, va));
         }
         unreachable!("level 0 always returns")
     }
@@ -339,7 +332,7 @@ impl Hart {
         va: u64,
         access: Access,
         eff: Priv,
-        tag: u64,
+        asid: u64,
         tlb_idx: usize,
     ) -> Result<u64, Fault> {
         let mut table_pa = (self.csr.satp & ((1u64 << 22) - 1)) << 12;
@@ -374,16 +367,18 @@ impl Hart {
             let want = PTE_A | if access.is_store() { PTE_D } else { 0 };
             let flags = pte & 0xff | want;
             if pte & want != want {
-                self.walk_write(bus, pte_pa, 4, pte | want)
+                self.walk_set_ad(bus, pte_pa, 4, want)
                     .map_err(|()| Fault::page(access, va))?;
             }
-            let pa = compose_pa(ppn, 12 + 10 * level, va);
-            self.tlb[tlb_idx] = TlbEntry {
-                tag,
-                pa_page: pa & !0xfff,
+            let shift = 12 + 10 * level;
+            self.tlb[tlb_idx] = Some(TlbEntry {
+                vpn: va >> 12,
+                asid,
+                ppn,
+                shift,
                 flags,
-            };
-            return Ok(pa);
+            });
+            return Ok(compose_pa(ppn, shift, va));
         }
         unreachable!("level 0 always returns")
     }
@@ -396,93 +391,92 @@ impl Hart {
         self.phys_read(bus, pa, size).map_err(|_| ())
     }
 
-    /// Write back a PTE (A/D update): PMP-checked as an S-mode store.
-    fn walk_write(&mut self, bus: &mut impl Bus, pa: u64, size: u8, value: u64) -> Result<(), ()> {
+    /// Set PTE A/D bits: PMP-checked as an S-mode store, performed
+    /// as an atomic OR so a concurrent software PTE update (or
+    /// another hart's A/D update) is not overwritten by a stale
+    /// read-modify-write.
+    fn walk_set_ad(&mut self, bus: &mut impl Bus, pa: u64, size: u8, bits: u64) -> Result<(), ()> {
         if !self.pmp_allowed(pa, size, Access::Store, Priv::S) {
             return Err(());
         }
-        self.phys_write(bus, pa, size, value).map_err(|_| ())
+        self.phys_atomic_rmw(bus, pa, size, AtomicOp::Or, bits, MemOrder::Relaxed)
+            .map(|_| ())
+            .map_err(|_| ())
     }
 
-    /// PMP permissions are constant within an aligned 4-byte word.
-    /// Preserve the byte-wise lowest-entry priority across PMP boundaries.
-    #[inline]
+    /// PMP check over the byte range [pa, pa+size). Per byte, the
+    /// lowest-numbered matching entry decides: unlocked entries do
+    /// not restrict M-mode; locked entries restrict everyone. No
+    /// matching entry allows M and denies S/U.
     fn pmp_allowed(&self, pa: u64, size: u8, access: Access, priv_mode: Priv) -> bool {
         if self.csr.pmpcfg == [0, 0] {
+            // Fast path (also the reset state): no entries at all.
             return priv_mode == Priv::M;
         }
         let bits = access.pmp_bits();
+        for off in 0..size as u64 {
+            let addr = pa.wrapping_add(off);
+            let mut decision = None;
+            for i in 0..16 {
+                if self.pmp_matches(i, addr) {
+                    decision = Some(self.csr.pmp_cfg_byte(i));
+                    break;
+                }
+            }
+            match decision {
+                None => {
+                    if priv_mode != Priv::M {
+                        return false;
+                    }
+                }
+                Some(cfg) => {
+                    if priv_mode == Priv::M && cfg & 0x80 == 0 {
+                        continue; // unlocked entries don't restrict M
+                    }
+                    if cfg & bits != bits {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether PMP entry `i` matches byte address `addr`.
+    /// Granularity is 4 bytes (G=0), so NA4 is supported.
+    fn pmp_matches(&self, i: usize, addr: u64) -> bool {
+        let cfg = self.csr.pmp_cfg_byte(i);
+        // pmpaddr holds addr>>2: 54 bits on RV64, 30 on RV32.
         let addr_mask = if self.is32 {
             (1u64 << 30) - 1
         } else {
             (1u64 << 54) - 1
         };
-        let first = self.csr.pmpcfg[0] as u8;
-        let last = pa.wrapping_add(size as u64 - 1);
-        // Firmware commonly uses the first entry to cover all RAM.
-        // When that entry contains the entire access, lower-priority
-        // entries cannot affect the result.
-        if last >= pa
-            && let Some((start, end)) = self.pmp_range(0, first, addr_mask)
-            && pa >= start
-            && last <= end
-        {
-            return pmp_permits(first, bits, priv_mode);
-        }
-        self.pmp_allowed_by_word(pa, size, bits, priv_mode, addr_mask)
-    }
-
-    #[inline(never)]
-    fn pmp_allowed_by_word(
-        &self,
-        pa: u64,
-        size: u8,
-        bits: u8,
-        priv_mode: Priv,
-        addr_mask: u64,
-    ) -> bool {
-        let mut offset = 0;
-        while offset < size as u64 {
-            let addr = pa.wrapping_add(offset);
-            let entry = (0..16).find_map(|i| {
-                let cfg = self.csr.pmp_cfg_byte(i);
-                let (start, end) = self.pmp_range(i, cfg, addr_mask)?;
-                (start <= addr && addr <= end).then_some(cfg)
-            });
-            if !entry.map_or(priv_mode == Priv::M, |cfg| {
-                pmp_permits(cfg, bits, priv_mode)
-            }) {
-                return false;
-            }
-            offset += 4 - (addr & 3);
-        }
-        true
-    }
-
-    /// Inclusive range of an enabled PMP entry. Bounds are byte addresses.
-    #[inline]
-    fn pmp_range(&self, i: usize, cfg: u8, addr_mask: u64) -> Option<(u64, u64)> {
         let pmpaddr = self.csr.pmpaddr[i] & addr_mask;
-        match (cfg >> 3) & 3 {
-            0 => None,
+        match (cfg >> 3) & 0x3 {
+            0 => false, // OFF
             1 => {
-                let start = if i == 0 {
+                // TOR: [pmpaddr[i-1]<<2, pmpaddr[i]<<2)
+                let lo = if i == 0 {
                     0
                 } else {
                     (self.csr.pmpaddr[i - 1] & addr_mask) << 2
                 };
-                let end = pmpaddr << 2;
-                (start < end).then(|| (start, end - 1))
+                let hi = pmpaddr << 2;
+                addr >= lo && addr < hi
             }
-            2 => Some((pmpaddr << 2, (pmpaddr << 2) | 3)),
+            2 => addr >> 2 == pmpaddr, // NA4: 4-byte region
             _ => {
-                let trailing = pmpaddr.trailing_ones();
-                if trailing >= if self.is32 { 30 } else { 53 } {
-                    return Some((0, u64::MAX));
+                // NAPOT: region size 2^(t+3) where t is the number
+                // of trailing ones in pmpaddr; compare addr>>2 above
+                // the low t+1 bits. A (nearly) all-ones pmpaddr
+                // covers the whole physical address space.
+                let t = pmpaddr.trailing_ones();
+                if t >= if self.is32 { 30 } else { 53 } {
+                    return true;
                 }
-                let mask = (1u64 << (trailing + 3)) - 1;
-                let start = (pmpaddr << 2) & !mask;
-                Some((start, start | mask))
+                let mask = !0u64 << (t + 1);
+                (addr >> 2) & mask == pmpaddr & mask
             }
         }
     }
@@ -520,32 +514,107 @@ impl Hart {
             bus.write(pa, size, value)
         };
         if result.is_ok() {
-            if let Some(res) = self.reservation
-                && pa < res.wrapping_add(8)
-                && res < pa.wrapping_add(size as u64)
-            {
-                self.reservation = None;
-            }
-            // Bloom pre-filter first: most stores miss it and skip
-            // the hash-set lookup entirely.
-            let page = pa >> 12;
-            if self.code_page_bloom & code_page_bit(page) != 0 {
-                self.check_code_page(page);
-            }
+            self.note_phys_write(pa, size);
         }
         result
     }
-    #[cold]
-    fn check_code_page(&mut self, page: u64) {
-        if self.code_pages.contains(&page) {
+
+    /// Side effects of a successful physical write by this hart:
+    /// clear an overlapping LR/SC reservation and invalidate the
+    /// decoded-block cache if the page holds cached code.
+    pub(crate) fn note_phys_write(&mut self, pa: u64, size: u8) {
+        if let Some(res) = self.reservation
+            && pa < res.wrapping_add(8)
+            && res < pa.wrapping_add(size as u64)
+        {
+            self.reservation = None;
+        }
+        // Bloom pre-filter first: most stores miss it and skip
+        // the hash-set lookup entirely.
+        let page = pa >> 12;
+        if self.code_page_bloom & code_page_bit(page) != 0 && self.code_pages.contains(&page) {
             self.invalidate_cache();
         }
     }
+
+    /// Atomic RMW at a physical address. Inside the exclusive RAM
+    /// slice it is done directly on the slice; otherwise the host's
+    /// atomic hook is responsible for cross-hart atomicity.
+    pub(crate) fn phys_atomic_rmw(
+        &mut self,
+        bus: &mut impl Bus,
+        pa: u64,
+        size: u8,
+        op: AtomicOp,
+        operand: u64,
+        order: MemOrder,
+    ) -> Result<u64, BusError> {
+        let result = match ram_atomic_rmw(bus, pa, size, op, operand) {
+            Some(old) => Ok(old),
+            None => bus.atomic_rmw(pa, size, op, operand, order),
+        };
+        if result.is_ok() {
+            self.note_phys_write(pa, size);
+        }
+        result
+    }
+
+    /// Load-reserved at a physical address (see
+    /// [`Bus::load_reserved`] for the host contract).
+    pub(crate) fn phys_load_reserved(
+        &mut self,
+        bus: &mut impl Bus,
+        pa: u64,
+        size: u8,
+        order: MemOrder,
+    ) -> Result<u64, BusError> {
+        if let Some(value) = ram_read(bus, pa, size) {
+            order.fence_after();
+            return Ok(value);
+        }
+        bus.load_reserved(pa, size, order)
+    }
+
+    /// Store-conditional at a physical address. The caller has
+    /// already verified brisk's local reservation matches `pa`.
+    pub(crate) fn phys_store_conditional(
+        &mut self,
+        bus: &mut impl Bus,
+        pa: u64,
+        size: u8,
+        value: u64,
+        order: MemOrder,
+    ) -> Result<bool, BusError> {
+        // Exclusive RAM slice: the local reservation is the whole
+        // story, so the store always succeeds.
+        order.fence_before();
+        if ram_write(bus, pa, size, value) {
+            self.note_phys_write(pa, size);
+            return Ok(true);
+        }
+        let result = bus.store_conditional(pa, size, value, order);
+        if matches!(result, Ok(true)) {
+            self.note_phys_write(pa, size);
+        }
+        result
+    }
 }
 
-#[inline]
-fn pmp_permits(cfg: u8, bits: u8, priv_mode: Priv) -> bool {
-    (priv_mode == Priv::M && cfg & 0x80 == 0) || cfg & bits == bits
+/// Atomic RMW inside the exclusive RAM slice, if `pa` lies in it.
+fn ram_atomic_rmw(
+    bus: &mut impl Bus,
+    pa: u64,
+    size: u8,
+    op: AtomicOp,
+    operand: u64,
+) -> Option<u64> {
+    let old = ram_read(bus, pa, size)?;
+    let new = op.compute(old, operand, size);
+    if ram_write(bus, pa, size, new) {
+        Some(old)
+    } else {
+        None
+    }
 }
 
 /// Physical address from a leaf PPN and the VA offset bits below

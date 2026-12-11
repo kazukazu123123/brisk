@@ -73,4 +73,21 @@ forms) take the slots RV64 uses for `c.ld`/`c.sd`.
 
 `cargo run --release --example bench`
 
-Run the expanded suite with `cargo run --release --example bench_workloads`.
+## SMP hosts
+
+brisk models one hart; coherence is the host's side of the `Bus`
+contract. The default `atomic_rmw`/`load_reserved`/
+`store_conditional` implementations are plain read-modify-write
+sequences, correct for a single hart only. A host sharing memory
+between harts must override them: AMO as one atomic operation on
+the memory itself (host CAS over atomic cells, not a lock plain
+stores do not take), LR recording a reservation in a shared
+monitor before reading, SC succeeding only while that reservation
+stands, and plain stores notifying the monitor. Page-table A/D
+updates also go through `atomic_rmw` (OR), so they compose with
+concurrent software PTE updates. The `ram()` fast-path slice must
+be exclusive to the hart; SMP hosts should serve shared RAM
+through `read`/`write` and the atomic hooks instead. `fence`
+defaults to a full host fence; `fence_i` lets the host invalidate
+sibling harts' decoded-block caches. See `src/bus.rs` for the full
+contract.

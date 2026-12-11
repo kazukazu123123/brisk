@@ -94,9 +94,9 @@ pub enum FpOp {
     MvToInt,
     /// fmv.w.x / fmv.d.x: integer register to FP register.
     MvToFp,
-    /// fcvt.<int>.<fmt>; result sign-extended for W/WU.
+    /// `fcvt.<int>.<fmt>`; result sign-extended for W/WU.
     CvtToInt(crate::float::IntKind),
-    /// fcvt.<fmt>.<int>.
+    /// `fcvt.<fmt>.<int>`.
     CvtFromInt(crate::float::IntKind),
     /// fcvt between S and D; `fmt` in [`Inst::Fp`] is the
     /// destination format, the source is the other one.
@@ -165,7 +165,10 @@ pub enum Inst {
         rs1: u8,
         rs2: u8,
     },
-    Fence,
+    Fence {
+        pred: u8,
+        succ: u8,
+    },
     FenceI,
     Ecall,
     Ebreak,
@@ -179,12 +182,14 @@ pub enum Inst {
         rd: u8,
         rs1: u8,
         size: u8,
+        order: crate::bus::MemOrder,
     },
     Sc {
         rd: u8,
         rs1: u8,
         rs2: u8,
         size: u8,
+        order: crate::bus::MemOrder,
     },
     Amo {
         op: AmoOp,
@@ -192,6 +197,7 @@ pub enum Inst {
         rs1: u8,
         rs2: u8,
         size: u8,
+        order: crate::bus::MemOrder,
     },
     Mret,
     Sret,
@@ -574,7 +580,10 @@ fn decode32(raw: u32, config: &crate::Config) -> Option<Inst> {
         }
         0x53 => decode_op_fp(rd, funct3, rs1, rs2, funct7, config),
         0x0f => match funct3 {
-            0 => Some(Inst::Fence),
+            0 => Some(Inst::Fence {
+                pred: ((raw >> 24) & 0xf) as u8,
+                succ: ((raw >> 20) & 0xf) as u8,
+            }),
             1 => {
                 if rd != 0 || rs1 != 0 {
                     // Reserved fields; spec says ignore, we accept.
@@ -766,20 +775,33 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
         _ => return None,
     };
     let funct5 = raw >> 27;
+    let order = crate::bus::MemOrder::from_aq_rl(raw >> 26 & 1 != 0, raw >> 25 & 1 != 0);
     match funct5 {
         0x02 => {
             if rs2 != 0 {
                 return None;
             }
-            Some(Inst::Lr { rd, rs1, size })
+            Some(Inst::Lr {
+                rd,
+                rs1,
+                size,
+                order,
+            })
         }
-        0x03 => Some(Inst::Sc { rd, rs1, rs2, size }),
+        0x03 => Some(Inst::Sc {
+            rd,
+            rs1,
+            rs2,
+            size,
+            order,
+        }),
         0x00 => Some(Inst::Amo {
             op: AmoOp::Add,
             rd,
             rs1,
             rs2,
             size,
+            order,
         }),
         0x01 => Some(Inst::Amo {
             op: AmoOp::Swap,
@@ -787,6 +809,7 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
             rs1,
             rs2,
             size,
+            order,
         }),
         0x04 => Some(Inst::Amo {
             op: AmoOp::Xor,
@@ -794,6 +817,7 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
             rs1,
             rs2,
             size,
+            order,
         }),
         0x08 => Some(Inst::Amo {
             op: AmoOp::Or,
@@ -801,6 +825,7 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
             rs1,
             rs2,
             size,
+            order,
         }),
         0x0c => Some(Inst::Amo {
             op: AmoOp::And,
@@ -808,6 +833,7 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
             rs1,
             rs2,
             size,
+            order,
         }),
         0x10 => Some(Inst::Amo {
             op: AmoOp::Min,
@@ -815,6 +841,7 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
             rs1,
             rs2,
             size,
+            order,
         }),
         0x14 => Some(Inst::Amo {
             op: AmoOp::Max,
@@ -822,6 +849,7 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
             rs1,
             rs2,
             size,
+            order,
         }),
         0x18 => Some(Inst::Amo {
             op: AmoOp::Minu,
@@ -829,6 +857,7 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
             rs1,
             rs2,
             size,
+            order,
         }),
         0x1c => Some(Inst::Amo {
             op: AmoOp::Maxu,
@@ -836,6 +865,7 @@ fn decode_atomic(raw: u32, rd: u8, funct3: u32, rs1: u8, rs2: u8, rv32: bool) ->
             rs1,
             rs2,
             size,
+            order,
         }),
         _ => None,
     }
@@ -987,8 +1017,8 @@ fn decode_compressed(raw: u16, config: &crate::Config) -> Option<Inst> {
                             imm,
                         })
                     } else {
-                        // c.lui
-                        if rd == 0 || imm6 == 0 {
+                        // c.lui; rd=x0 with nzimm!=0 is a HINT (NOP).
+                        if imm6 == 0 {
                             return None;
                         }
                         Some(Inst::Lui {
@@ -1101,8 +1131,10 @@ fn decode_compressed(raw: u16, config: &crate::Config) -> Option<Inst> {
                     })
                 }
                 2 | 3 => {
-                    if rd == 0 {
-                        return None; // reserved
+                    // rd=x0 is reserved for c.lwsp/c.ldsp, but f0 is
+                    // a real destination for c.flwsp (RV32 funct3=3).
+                    if rd == 0 && !(funct3 == 3 && rv32) {
+                        return None;
                     }
                     // funct3=2: c.lwsp. funct3=3: c.ldsp on RV64,
                     // c.flwsp on RV32 (word offset encoding, like
@@ -1205,8 +1237,9 @@ fn decode_compressed(raw: u16, config: &crate::Config) -> Option<Inst> {
                     }
                 }
                 1 => {
-                    if rd == 0 || !config.fp_enabled(crate::float::Fmt::D) {
-                        return None; // reserved / D disabled
+                    // c.fldsp: f0 is a valid destination.
+                    if !config.fp_enabled(crate::float::Fmt::D) {
+                        return None; // D disabled
                     }
                     let imm = (((raw >> 5) & 0x3) << 3)
                         | (((raw >> 12) & 1) << 5)

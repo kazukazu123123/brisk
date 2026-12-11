@@ -112,10 +112,14 @@ impl Config {
         self.xlen == Xlen::Rv32
     }
 
-    /// Apply cross-extension rules: D requires F.
+    /// Apply cross-extension rules: D requires F, and S requires U
+    /// (the supported privilege combinations are M, M+U, M+S+U).
     pub fn normalized(mut self) -> Config {
         if !self.f {
             self.d = false;
+        }
+        if self.s {
+            self.u = true;
         }
         self
     }

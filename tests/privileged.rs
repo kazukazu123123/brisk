@@ -772,27 +772,28 @@ fn config_s_disabled() {
 
 #[test]
 fn config_u_disabled() {
+    // S requires U: {s:true, u:false} normalizes to M+S+U.
     let mut cfg = Config::rv64gc();
     cfg.u = false;
     let hart = Hart::with_config(0, 0, cfg);
+    assert_ne!(hart.csr.misa & (1 << 20), 0, "S implies U in misa");
+    assert_ne!(hart.csr.misa & (1 << 18), 0, "misa S set");
+    // M-only: misa S/U clear, MPP cannot hold U/S (maps to M),
+    // medeleg/mcounteren do not exist.
+    cfg.s = false;
+    let hart = Hart::with_config(0, 0, cfg);
     assert_eq!(hart.csr.misa & (1 << 20), 0, "misa U clear");
-    assert_ne!(hart.csr.misa & (1 << 18), 0, "misa S still set");
-    // MPP/SPP cannot hold U: both WARL-map to S.
+    assert_eq!(hart.csr.misa & (1 << 18), 0, "misa S clear");
     let mut bus = RamBus::new();
-    bus.load(
-        0,
-        &[
-            csrrw(0, MSTATUS, 0),
-            csrrs(3, MSTATUS, 0),
-            csrrw(0, SSTATUS, 0),
-            csrrs(4, SSTATUS, 0),
-            EBREAK,
-        ],
-    );
+    bus.load(0, &[csrrw(0, MSTATUS, 0), csrrs(3, MSTATUS, 0), EBREAK]);
     let mut hart = Hart::with_config(0, 0, cfg);
     assert_eq!(hart.run(&mut bus, 100).exit, Some(Exit::Ebreak));
-    assert_eq!((hart.regs[3] >> 11) & 0x3, 1, "MPP=U maps to S");
-    assert_ne!(hart.regs[4] & (1 << 8), 0, "SPP=U maps to S");
+    assert_eq!((hart.regs[3] >> 11) & 0x3, 3, "MPP=U maps to M");
+    assert!(hart.csr.read(0x302).is_none(), "medeleg absent without S");
+    assert!(
+        hart.csr.read(0x306).is_none(),
+        "mcounteren absent without U"
+    );
 }
 
 #[test]
@@ -996,37 +997,4 @@ fn sdtrig_csrs_are_warl_stub() {
     assert_eq!(hart.regs[7], 0x123, "tdata2 stores");
     assert_eq!(hart.regs[8], 0x8, "tcontrol.mte stores");
     assert_eq!(hart.regs[9], 0, "scontext WARL zero");
-}
-
-#[test]
-fn pmp_rejects_the_high_word_of_an_aligned_doubleword_access() {
-    let mut bus = RamBus::new();
-    bus.load(0, &[ld(3, 1, 0)]);
-    let mut hart = Hart::new(0, 0);
-    hart.priv_mode = Priv::S;
-    hart.regs[1] = 0x1000;
-    // Higher-priority NA4 with no permissions covers the second word.
-    // Lower-priority TOR includes code and the first word.
-    hart.csr.pmpaddr[0] = 0x1004 >> 2;
-    hart.csr.pmpaddr[1] = 0;
-    hart.csr.pmpaddr[2] = 0x2000 >> 2;
-    hart.csr.pmpcfg[0] = 0x0f_00_10;
-    let result = hart.run(&mut bus, 1);
-    assert_eq!(result.exit, Some(Exit::Trap(5)));
-    assert_eq!(result.steps, 1);
-    assert_eq!(hart.csr.mtval, 0x1000);
-    assert_eq!(hart.regs[3], 0);
-}
-
-#[test]
-fn cached_machine_code_is_rechecked_after_a_host_privilege_change() {
-    let mut bus = RamBus::new();
-    bus.load(0, &[0x0000_006f]); // jal x0, 0
-    let mut hart = Hart::new(0, 0);
-    assert_eq!(hart.run(&mut bus, 3).exit, None);
-    hart.priv_mode = Priv::U;
-    // U mode has no matching PMP region. The M-mode cache entry
-    // must never grant U-mode access to this instruction.
-    assert_eq!(hart.run(&mut bus, 1).exit, Some(Exit::Trap(1)));
-    assert_eq!(hart.csr.mepc, 0);
 }

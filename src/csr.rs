@@ -11,6 +11,8 @@ pub mod addr {
     pub const SIE: u16 = 0x104;
     pub const STVEC: u16 = 0x105;
     pub const SCOUNTEREN: u16 = 0x106;
+    /// Supervisor environment configuration (WARL zero here).
+    pub const SENVCFG: u16 = 0x10a;
     pub const SSCRATCH: u16 = 0x140;
     pub const SEPC: u16 = 0x141;
     pub const SCAUSE: u16 = 0x142;
@@ -68,6 +70,8 @@ pub mod addr {
     pub const MARCHID: u16 = 0xf12;
     pub const MIMPID: u16 = 0xf13;
     pub const MHARTID: u16 = 0xf14;
+    /// Machine configuration pointer (reads zero: no config blob).
+    pub const MCONFIGPTR: u16 = 0xf15;
 }
 
 // mstatus/sstatus fields. sstatus is a masked view of mstatus: the
@@ -190,6 +194,10 @@ pub struct Csrs {
     pub s_enabled: bool,
     /// Whether U-mode is enabled in the hart's `Config`.
     pub u_enabled: bool,
+    /// Whether F is enabled (drives mstatus.FS existence).
+    pub f_enabled: bool,
+    /// Whether C is enabled (drives mepc/sepc low-bit masking).
+    pub c_enabled: bool,
     pub mcycle: u64,
     pub minstret: u64,
     /// Host-maintained time CSR value.
@@ -197,8 +205,9 @@ pub struct Csrs {
     pub hart_id: u64,
     /// Floating-point accrued exception flags (fflags, 5 bits).
     pub fflags: u32,
-    /// Floating-point rounding mode (frm, values 0..=4 only; writes
-    /// of 5..=7 are WARL-ignored, leaving frm unchanged).
+    /// Floating-point rounding mode (frm). Values 5..=7 are stored
+    /// and read back; a dynamic-rounding FP instruction then traps
+    /// illegal, per spec (frm is not WARL).
     pub frm: u32,
     /// misa value for this hart's configuration.
     pub misa: u64,
@@ -241,6 +250,8 @@ impl Csrs {
             xlen: 64,
             s_enabled: true,
             u_enabled: true,
+            f_enabled: true,
+            c_enabled: true,
             mcycle: 0,
             minstret: 0,
             time: 0,
@@ -255,7 +266,12 @@ impl Csrs {
 
     /// Current mip value as seen by software.
     pub fn mip(&self) -> u64 {
-        (self.mip_sw & MIP_WRITABLE) | (self.mip_ext & IRQ_ALL)
+        let all = if self.s_enabled {
+            IRQ_ALL
+        } else {
+            IRQ_MSI | IRQ_MTI | IRQ_MEI
+        };
+        (self.mip_sw & MIP_WRITABLE & all) | (self.mip_ext & all)
     }
 
     /// WARL-normalize an MPP field value (2 bits) for this config:
@@ -280,12 +296,29 @@ impl Csrs {
     }
 
     fn mstatus_writable(&self) -> u64 {
+        let mut mask = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK;
         if self.s_enabled {
-            MSTATUS_WRITABLE
-        } else {
-            // No S-mode: the S fields of mstatus read as zero.
-            MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP_MASK | MSTATUS_FS_MASK | MSTATUS_MPRV
+            mask |= MSTATUS_SIE
+                | MSTATUS_SPIE
+                | MSTATUS_SPP
+                | MSTATUS_SUM
+                | MSTATUS_MXR
+                | MSTATUS_TVM
+                | MSTATUS_TSR;
         }
+        // TW is writable whenever a mode below M exists.
+        if self.s_enabled || self.u_enabled {
+            mask |= MSTATUS_TW;
+        }
+        // MPRV exists only with U-mode.
+        if self.u_enabled {
+            mask |= MSTATUS_MPRV;
+        }
+        // FS is hardwired zero when neither F nor S is present.
+        if self.f_enabled || self.s_enabled {
+            mask |= MSTATUS_FS_MASK;
+        }
+        mask
     }
 
     /// Whether the owning hart is RV32.
@@ -305,6 +338,12 @@ impl Csrs {
         } else {
             0
         }
+    }
+
+    /// Mask for mepc/sepc writes: bit 0 always zero, bit 1 too
+    /// when C is disabled (IALIGN=32).
+    pub fn epc_mask(&self) -> u64 {
+        if self.c_enabled { !0x1 } else { !0x3 }
     }
 
     /// One PMP entry's cfg byte.
@@ -337,13 +376,15 @@ impl Csrs {
             addr::SCAUSE => self.scause,
             addr::STVAL => self.stval,
             addr::SATP => self.satp,
-            addr::MEDELEG => self.medeleg,
-            addr::MIDELEG => self.mideleg,
+            addr::MEDELEG if self.s_enabled => self.medeleg,
+            addr::MIDELEG if self.s_enabled => self.mideleg,
             // menvcfg/menvcfgh/mstatush are WARL read-as-zero (no
             // Sstc, little-endian only); writes are ignored in
             // `write`. The high halves exist only on RV32.
-            addr::MENVCFG => 0,
-            addr::MENVCFGH | addr::MSTATUSH if rv32 => 0,
+            addr::MENVCFG if self.u_enabled => 0,
+            addr::SENVCFG => 0,
+            addr::MENVCFGH if rv32 && self.u_enabled => 0,
+            addr::MSTATUSH if rv32 => 0,
             // pmpcfg CSR mapping: RV64 reads 8 entries per CSR
             // (pmpcfg0/pmpcfg2; pmpcfg1/pmpcfg3 do not exist), RV32
             // reads 4 entries per CSR (pmpcfg0-3).
@@ -360,7 +401,7 @@ impl Csrs {
             addr::MISA => self.misa,
             addr::MIE => self.mie,
             addr::MTVEC => self.mtvec,
-            addr::MCOUNTEREN => self.mcounteren,
+            addr::MCOUNTEREN if self.u_enabled => self.mcounteren,
             addr::MCOUNTINHIBIT => self.mcountinhibit,
             addr::MSCRATCH => self.mscratch,
             addr::MEPC => self.mepc,
@@ -382,7 +423,7 @@ impl Csrs {
             addr::TDATA2 => self.tdata2,
             addr::TCONTROL => self.tcontrol,
             addr::SCONTEXT => 0,
-            addr::MVENDORID | addr::MARCHID | addr::MIMPID => 0,
+            addr::MVENDORID | addr::MARCHID | addr::MIMPID | addr::MCONFIGPTR => 0,
             addr::MHARTID => self.hart_id,
             _ => return None,
         };
@@ -435,7 +476,7 @@ impl Csrs {
             addr::STVEC => self.stvec = value & !0x2, // mode 2/3 -> direct
             addr::SCOUNTEREN => self.scounteren = value & 0x7,
             addr::SSCRATCH => self.sscratch = value,
-            addr::SEPC => self.sepc = value & !0x1,
+            addr::SEPC => self.sepc = value & self.epc_mask(),
             addr::SCAUSE => self.scause = value,
             addr::STVAL => self.stval = value,
             addr::SATP => {
@@ -453,10 +494,12 @@ impl Csrs {
                     }
                 }
             }
-            addr::MEDELEG => self.medeleg = value & MEDELEG_MASK,
-            addr::MIDELEG => self.mideleg = value & MIDELEG_MASK,
-            addr::MENVCFG => {} // WARL: writes ignored, reads zero
-            addr::MENVCFGH | addr::MSTATUSH if rv32 => {}
+            addr::MEDELEG if self.s_enabled => self.medeleg = value & MEDELEG_MASK,
+            addr::MIDELEG if self.s_enabled => self.mideleg = value & MIDELEG_MASK,
+            addr::MENVCFG if self.u_enabled => {} // WARL zero
+            addr::SENVCFG => {}                   // WARL zero
+            addr::MENVCFGH if rv32 && self.u_enabled => {}
+            addr::MSTATUSH if rv32 => {}
             // pmpcfg writes cover 8 entries on RV64, 4 on RV32 (see
             // the mapping note in `read`).
             addr::PMPCFG0 => self.write_pmpcfg(0, if rv32 { 4 } else { 8 }, value),
@@ -481,28 +524,27 @@ impl Csrs {
                 }
             }
             addr::MISA => {}
-            addr::MIE => self.mie = value & IRQ_ALL,
+            addr::MIE => {
+                self.mie = value
+                    & if self.s_enabled {
+                        IRQ_ALL
+                    } else {
+                        IRQ_MSI | IRQ_MTI | IRQ_MEI
+                    }
+            }
             addr::MTVEC => self.mtvec = value & !0x2, // mode 2/3 reserved -> direct
-            addr::MCOUNTEREN => self.mcounteren = value & 0x7,
+            addr::MCOUNTEREN if self.u_enabled => self.mcounteren = value & 0x7,
             addr::MCOUNTINHIBIT => self.mcountinhibit = value & 0x5,
             addr::MSCRATCH => self.mscratch = value,
-            addr::MEPC => self.mepc = value & !0x1,
+            addr::MEPC => self.mepc = value & self.epc_mask(),
             addr::MCAUSE => self.mcause = value,
             addr::MTVAL => self.mtval = value,
             addr::MIP => self.mip_sw = value & MIP_WRITABLE,
             addr::FFLAGS => self.fflags = (value & 0x1f) as u32,
-            addr::FRM => {
-                // WARL: only valid rounding modes are stored.
-                if value & 0x7 <= 4 {
-                    self.frm = (value & 0x7) as u32;
-                }
-            }
+            addr::FRM => self.frm = (value & 0x7) as u32,
             addr::FCSR => {
                 self.fflags = (value & 0x1f) as u32;
-                let frm = (value >> 5) & 0x7;
-                if frm <= 4 {
-                    self.frm = frm as u32;
-                }
+                self.frm = ((value >> 5) & 0x7) as u32;
             }
             addr::MCYCLE => {
                 // On RV32 this writes only the low half; mcycleh
@@ -548,7 +590,10 @@ impl Csrs {
             if old_byte & 0x80 != 0 {
                 continue; // locked until reset
             }
-            let byte = ((value >> (8 * i)) as u8) & 0x9f;
+            let mut byte = ((value >> (8 * i)) as u8) & 0x9f;
+            if byte & 0x3 == 0x2 {
+                byte &= !0x2; // R=0,W=1 is reserved; legalize to no access
+            }
             let shift = 8 * (entry % 8);
             self.pmpcfg[entry / 8] =
                 (self.pmpcfg[entry / 8] & !(0xffu64 << shift)) | ((byte as u64) << shift);

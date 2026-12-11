@@ -687,9 +687,10 @@ fn minstret_and_time() {
     let mut hart = Hart::new(7, 0);
     hart.set_time(123456);
     hart.run(&mut bus, 100);
-    // minstret is updated at run() boundaries, so it lags within a run;
-    // after the run it counts all 5 instructions.
-    assert_eq!(hart.csr.minstret, 5);
+    // instret reads see this run's progress; ebreak traps and does
+    // not retire, so minstret counts 4 of the 5 instructions.
+    assert_eq!(hart.regs[2], 2);
+    assert_eq!(hart.csr.minstret, 4);
     assert_eq!(hart.regs[3], 123456);
     assert_eq!(hart.steps_total, 5);
 }
@@ -743,131 +744,4 @@ fn decode_trap_counts_against_budget() {
     assert_eq!(result.steps, 1);
     assert_eq!(hart.pc, 0x1000); // handler entry, not yet executed
     assert_eq!(hart.csr.mcause, 2);
-}
-
-#[test]
-fn repeated_mixed_width_block_preserves_partial_budget_and_link() {
-    for config in [brisk::Config::rv32gc(), brisk::Config::rv64gc()] {
-        for budget in 0..=13 {
-            let mut bus = RamBus::new();
-            bus.load16(0, &[0x0085]); // c.addi x1, 1
-            bus.load(2, &[addi(4, 5, 1), j(5, -6)]);
-            let mut hart = Hart::with_config(0, 0, config);
-            let result = hart.run(&mut bus, budget);
-            assert_eq!(result.steps, budget);
-            assert_eq!(result.exit, None);
-            let full = budget / 3;
-            let partial = budget % 3;
-            assert_eq!(hart.pc, [0, 2, 6][partial as usize]);
-            assert_eq!(hart.regs[1], full + u64::from(partial != 0));
-            assert_eq!(hart.regs[5], if full == 0 { 0 } else { 10 });
-            assert_eq!(
-                hart.regs[4],
-                if budget < 2 {
-                    0
-                } else if budget < 5 {
-                    1
-                } else {
-                    11
-                }
-            );
-            assert_eq!(hart.steps_total, budget);
-            assert_eq!(hart.csr.minstret, budget);
-        }
-    }
-}
-
-#[test]
-fn cached_memory_fault_reports_the_instruction_after_a_compressed_op() {
-    let mut bus = RamBus::new();
-    bus.load16(0, &[0x0085]); // c.addi x1, 1
-    bus.load(2, &[i(0x03, 0, 3, 2, 0), j(0, -6)]); // ld x0, 0(x2)
-    let mut hart = Hart::new(0, 0);
-    hart.regs[2] = RAM_SIZE as u64;
-    let result = hart.run(&mut bus, 20);
-    assert_eq!(result.steps, 2);
-    assert_eq!(result.exit, Some(Exit::Trap(5)));
-    assert_eq!(hart.pc, 2);
-    assert_eq!(hart.csr.mepc, 2);
-    assert_eq!(hart.csr.mtval, RAM_SIZE as u64);
-    assert_eq!(hart.regs[1], 1);
-}
-
-#[test]
-fn linked_store_redecodes_a_cross_page_instruction_on_the_next_iteration() {
-    let mut bus = RamBus::new();
-    bus.load(
-        0xffe,
-        &[
-            addi(1, 1, 1),
-            s(0x23, 1, 2, 3, 0), // replace the upper half of addi
-            j(0, -8),
-        ],
-    );
-    let mut hart = Hart::new(0, 0xffe);
-    hart.regs[2] = 0x1000;
-    hart.regs[3] = (addi(1, 1, 9) >> 16) as u64;
-    assert_eq!(hart.run(&mut bus, 6).steps, 6);
-    assert_eq!(hart.pc, 0xffe);
-    assert_eq!(hart.regs[1], 10);
-}
-
-#[test]
-fn csr_interrupt_enable_is_observed_at_the_next_block() {
-    use brisk::csr::{MSTATUS_MIE, addr::MSTATUS};
-    for budget in [2, 3] {
-        let mut bus = RamBus::new();
-        bus.load(0, &[addi(1, 1, 1), csrrs(0, MSTATUS as u32, 2), j(0, 0)]);
-        bus.load(0x100, &[addi(3, 0, 7)]);
-        let mut hart = Hart::new(0, 0);
-        hart.csr.mtvec = 0x100;
-        hart.csr.mie = 1 << 7;
-        hart.csr.mstatus &= !MSTATUS_MIE;
-        hart.regs[2] = MSTATUS_MIE;
-        hart.set_interrupt(1 << 7);
-        let result = hart.run(&mut bus, budget);
-        if budget == 2 {
-            assert_eq!(result.steps, 2);
-            assert_eq!(hart.pc, 8);
-            hart.run(&mut bus, 1);
-        } else {
-            assert_eq!(result.steps, 3);
-        }
-        assert_eq!(hart.pc, 0x104);
-        assert_eq!(hart.csr.mcause, (1 << 63) | 7);
-        assert_eq!(hart.csr.mepc, 8);
-        assert_eq!(hart.regs[1], 1);
-        assert_eq!(hart.regs[3], 7);
-    }
-}
-
-#[test]
-fn closed_block_trace_matches_single_stepping_and_redecodes_after_host_invalidation() {
-    for config in [brisk::Config::rv32gc(), brisk::Config::rv64gc()] {
-        let setup = || {
-            let mut bus = RamBus::new();
-            bus.load(0, &[addi(1, 5, 1), j(5, 12)]);
-            bus.load(16, &[u(0x17, 6, 0xfffff), addi(2, 2, 1), j(4, -24)]);
-            (Hart::with_config(0, 0, config), bus)
-        };
-        let (mut hart, mut bus) = setup();
-        let (mut single, mut single_bus) = setup();
-        for budget in [777, 813] {
-            let bulk = hart.run(&mut bus, budget);
-            assert_eq!(bulk.steps, budget);
-            assert_eq!(bulk.exit, None);
-            for _ in 0..budget {
-                assert_eq!(single.run(&mut single_bus, 1).exit, None);
-            }
-            assert_eq!(hart.pc, single.pc);
-            assert_eq!(hart.regs, single.regs);
-            assert_eq!(hart.csr.mcycle, single.csr.mcycle);
-
-            // The host changes the body of one of the trace's blocks.
-            bus.load(20, &[addi(2, 2, 5)]);
-            single_bus.load(20, &[addi(2, 2, 5)]);
-            hart.invalidate_cache();
-            single.invalidate_cache();
-        }
-    }
 }

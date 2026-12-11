@@ -1,14 +1,102 @@
 //! Single-instruction execution.
 
-use crate::bus::Bus;
+use crate::bus::{AtomicOp, Bus};
 use crate::csr::{self, addr};
-use crate::decode::{AluOp, AmoOp, BranchOp, CsrOp, Decoded, Inst};
+use crate::decode::{AluOp, BranchOp, CsrOp, Decoded, Inst};
 use crate::hart::{Access, Fault, Flow, Hart, Priv};
 
 impl Hart {
-    #[inline(never)]
-    pub(super) fn exec(&mut self, dec: &Decoded, pc: u64) -> Flow {
+    #[inline]
+    pub(crate) fn exec(
+        &mut self,
+        bus: &mut impl Bus,
+        dec: &Decoded,
+        pc: u64,
+        steps_before: u64,
+        retired_before: u64,
+    ) -> Flow {
         match dec.inst {
+            Inst::Lui { rd, imm } => {
+                self.set_reg(rd, imm);
+                Flow::Next
+            }
+            Inst::Auipc { rd, imm } => {
+                self.set_reg(rd, pc.wrapping_add(imm));
+                Flow::Next
+            }
+            Inst::Jal { rd, off } => {
+                self.set_reg(rd, pc.wrapping_add(dec.len as u64));
+                Flow::Jump(pc.wrapping_add(off as u64))
+            }
+            Inst::Jalr { rd, rs1, imm } => {
+                let target = self.regs[rs1 as usize].wrapping_add(imm as u64) & !0x1;
+                self.set_reg(rd, pc.wrapping_add(dec.len as u64));
+                Flow::Jump(target)
+            }
+            Inst::Branch { op, rs1, rs2, off } => {
+                let a = self.regs[rs1 as usize];
+                let b = self.regs[rs2 as usize];
+                // On RV32 registers hold zero-extended 32-bit
+                // values, so signed compares go through i32.
+                let taken = if self.is32 {
+                    match op {
+                        BranchOp::Eq => a == b,
+                        BranchOp::Ne => a != b,
+                        BranchOp::Lt => (a as u32 as i32) < (b as u32 as i32),
+                        BranchOp::Ge => (a as u32 as i32) >= (b as u32 as i32),
+                        BranchOp::Ltu => a < b,
+                        BranchOp::Geu => a >= b,
+                    }
+                } else {
+                    match op {
+                        BranchOp::Eq => a == b,
+                        BranchOp::Ne => a != b,
+                        BranchOp::Lt => (a as i64) < (b as i64),
+                        BranchOp::Ge => (a as i64) >= (b as i64),
+                        BranchOp::Ltu => a < b,
+                        BranchOp::Geu => a >= b,
+                    }
+                };
+                if taken {
+                    Flow::Jump(pc.wrapping_add(off as u64))
+                } else {
+                    Flow::Next
+                }
+            }
+            Inst::Load { op, rd, rs1, imm } => {
+                let addr = self.regs[rs1 as usize].wrapping_add(imm as u64);
+                match self.read_mem(bus, addr, op.size, Access::Load) {
+                    Ok(value) => {
+                        let value = if op.signed {
+                            sign_extend(value, op.size)
+                        } else {
+                            value
+                        };
+                        self.set_reg(rd, value);
+                        Flow::Next
+                    }
+                    Err(f) => Flow::Trap {
+                        cause: f.cause,
+                        tval: f.tval,
+                    },
+                }
+            }
+            Inst::Store {
+                size,
+                rs1,
+                rs2,
+                imm,
+            } => {
+                let addr = self.regs[rs1 as usize].wrapping_add(imm as u64);
+                let value = self.regs[rs2 as usize];
+                match self.write_mem(bus, addr, size, value, Access::Store) {
+                    Ok(()) => Flow::Next,
+                    Err(f) => Flow::Trap {
+                        cause: f.cause,
+                        tval: f.tval,
+                    },
+                }
+            }
             Inst::AluImm { op, rd, rs1, imm } => {
                 let a = self.regs[rs1 as usize];
                 let value = if self.is32 {
@@ -41,8 +129,13 @@ impl Hart {
                 self.set_reg(rd, alu_w(op, a, b));
                 Flow::Next
             }
+            Inst::Fence { pred, succ } => {
+                bus.fence(pred, succ);
+                Flow::Next
+            }
             Inst::FenceI => {
                 self.invalidate_cache();
+                bus.fence_i();
                 Flow::Next
             }
             Inst::Ecall => Flow::Trap {
@@ -59,44 +152,34 @@ impl Hart {
                 rd,
                 csr: csr_addr,
                 rs1,
-            } => self.exec_csr(op, rd, csr_addr, rs1, dec.raw),
-            _ => unreachable!("instruction handled by the block executor"),
-        }
-    }
-
-    #[inline]
-    pub(super) fn branch_taken(&self, op: BranchOp, rs1: u8, rs2: u8) -> bool {
-        let a = self.regs[rs1 as usize];
-        let b = self.regs[rs2 as usize];
-        // On RV32 registers hold zero-extended 32-bit
-        // values, so signed compares go through i32.
-        if self.is32 {
-            match op {
-                BranchOp::Eq => a == b,
-                BranchOp::Ne => a != b,
-                BranchOp::Lt => (a as u32 as i32) < (b as u32 as i32),
-                BranchOp::Ge => (a as u32 as i32) >= (b as u32 as i32),
-                BranchOp::Ltu => a < b,
-                BranchOp::Geu => a >= b,
-            }
-        } else {
-            match op {
-                BranchOp::Eq => a == b,
-                BranchOp::Ne => a != b,
-                BranchOp::Lt => (a as i64) < (b as i64),
-                BranchOp::Ge => (a as i64) >= (b as i64),
-                BranchOp::Ltu => a < b,
-                BranchOp::Geu => a >= b,
+            } => self.exec_csr(op, rd, csr_addr, rs1, dec.raw, steps_before, retired_before),
+            // Cold arms live in `exec_cold` so the hot dispatch
+            // (integer ALU, load/store, control flow) stays small.
+            Inst::Lr { .. }
+            | Inst::Sc { .. }
+            | Inst::Amo { .. }
+            | Inst::Mret
+            | Inst::Sret
+            | Inst::SfenceVma
+            | Inst::Wfi => self.exec_cold(bus, dec),
+            Inst::FpLoad { .. } | Inst::FpStore { .. } | Inst::Fp { .. } | Inst::FpFma { .. } => {
+                self.exec_fp(bus, dec)
             }
         }
     }
 
-    /// Atomics and privilege-return/fence/wait instructions.
+    /// Atomics and privilege-return/fence/wait instructions: rare
+    /// in hot loops, kept out of the inlined `exec` dispatch.
     #[cold]
     #[inline(never)]
-    pub(super) fn exec_cold(&mut self, bus: &mut impl Bus, dec: &Decoded) -> Flow {
+    fn exec_cold(&mut self, bus: &mut impl Bus, dec: &Decoded) -> Flow {
         match dec.inst {
-            Inst::Lr { rd, rs1, size } => {
+            Inst::Lr {
+                rd,
+                rs1,
+                size,
+                order,
+            } => {
                 let addr = self.regs[rs1 as usize];
                 if addr & (size as u64 - 1) != 0 {
                     return Flow::Trap {
@@ -109,7 +192,7 @@ impl Hart {
                     Ok(pa) => pa,
                     Err(f) => return trap(f),
                 };
-                match self.phys_read(bus, pa, size) {
+                match self.phys_load_reserved(bus, pa, size, order) {
                     Ok(value) => {
                         self.reservation = Some(pa);
                         self.set_reg(rd, sign_extend(value, size));
@@ -118,7 +201,13 @@ impl Hart {
                     Err(_) => trap(Fault::access(Access::Lr, addr)),
                 }
             }
-            Inst::Sc { rd, rs1, rs2, size } => {
+            Inst::Sc {
+                rd,
+                rs1,
+                rs2,
+                size,
+                order,
+            } => {
                 let addr = self.regs[rs1 as usize];
                 if addr & (size as u64 - 1) != 0 {
                     return Flow::Trap {
@@ -133,13 +222,14 @@ impl Hart {
                 let reserved = self.reservation == Some(pa);
                 self.reservation = None;
                 if !reserved {
+                    bus.reservation_clear();
                     self.set_reg(rd, 1);
                     return Flow::Next;
                 }
                 let value = self.regs[rs2 as usize];
-                match self.phys_write(bus, pa, size, value) {
-                    Ok(()) => {
-                        self.set_reg(rd, 0);
+                match self.phys_store_conditional(bus, pa, size, value, order) {
+                    Ok(success) => {
+                        self.set_reg(rd, u64::from(!success));
                         Flow::Next
                     }
                     Err(_) => trap(Fault::access(Access::Sc, addr)),
@@ -151,6 +241,7 @@ impl Hart {
                 rs1,
                 rs2,
                 size,
+                order,
             } => {
                 let addr = self.regs[rs1 as usize];
                 if addr & (size as u64 - 1) != 0 {
@@ -163,14 +254,20 @@ impl Hart {
                     Ok(pa) => pa,
                     Err(f) => return trap(f),
                 };
-                let old = match self.phys_read(bus, pa, size) {
-                    Ok(v) => v,
-                    Err(_) => return trap(Fault::access(Access::Amo, addr)),
-                };
                 let operand = self.regs[rs2 as usize];
-                let new = amo_compute(op, old, operand, size);
-                match self.phys_write(bus, pa, size, new) {
-                    Ok(()) => {
+                let atomic_op = match op {
+                    crate::decode::AmoOp::Add => AtomicOp::Add,
+                    crate::decode::AmoOp::Swap => AtomicOp::Swap,
+                    crate::decode::AmoOp::Xor => AtomicOp::Xor,
+                    crate::decode::AmoOp::Or => AtomicOp::Or,
+                    crate::decode::AmoOp::And => AtomicOp::And,
+                    crate::decode::AmoOp::Min => AtomicOp::Min,
+                    crate::decode::AmoOp::Max => AtomicOp::Max,
+                    crate::decode::AmoOp::Minu => AtomicOp::Minu,
+                    crate::decode::AmoOp::Maxu => AtomicOp::Maxu,
+                };
+                match self.phys_atomic_rmw(bus, pa, size, atomic_op, operand, order) {
+                    Ok(old) => {
                         self.set_reg(rd, sign_extend(old, size));
                         Flow::Next
                     }
@@ -253,7 +350,16 @@ impl Hart {
         }
     }
 
-    fn exec_csr(&mut self, op: CsrOp, rd: u8, csr_addr: u16, rs1: u8, raw: u32) -> Flow {
+    fn exec_csr(
+        &mut self,
+        op: CsrOp,
+        rd: u8,
+        csr_addr: u16,
+        rs1: u8,
+        raw: u32,
+        steps_before: u64,
+        retired_before: u64,
+    ) -> Flow {
         // Privilege check: CSR address bits [9:8] encode the minimum
         // privilege level.
         let csr_priv = (csr_addr >> 8) & 0x3;
@@ -274,6 +380,7 @@ impl Hart {
                 | addr::SIP
                 | addr::SATP
                 | addr::SCONTEXT
+                | addr::SENVCFG
         );
         if is_s_csr && !self.config.s {
             return illegal(raw);
@@ -308,8 +415,32 @@ impl Hart {
         if is_fp_csr && (!self.config.f || self.fs_off()) {
             return illegal(raw);
         }
-        let Some(old) = self.csr.read(csr_addr) else {
+        let Some(stored) = self.csr.read(csr_addr) else {
             return illegal(raw);
+        };
+        // mcycle/minstret are folded in at the end of the run; a
+        // guest reading them mid-run must see this run's progress
+        // (excluding the CSR instruction itself, not yet retired).
+        let old = match csr_addr {
+            addr::MCYCLE | addr::CYCLE => {
+                stored.wrapping_add(steps_before.wrapping_sub(self.cycle_credit))
+            }
+            addr::MINSTRET | addr::INSTRET => {
+                stored.wrapping_add(retired_before.wrapping_sub(self.retired_credit))
+            }
+            addr::MCYCLEH | addr::CYCLEH => {
+                self.csr
+                    .mcycle
+                    .wrapping_add(steps_before.wrapping_sub(self.cycle_credit))
+                    >> 32
+            }
+            addr::MINSTRETH | addr::INSTRETH => {
+                self.csr
+                    .minstret
+                    .wrapping_add(retired_before.wrapping_sub(self.retired_credit))
+                    >> 32
+            }
+            _ => stored,
         };
         let (src, write) = match op {
             CsrOp::Rw => (self.regs[rs1 as usize], true),
@@ -331,6 +462,11 @@ impl Hart {
             };
             if !self.csr.write(csr_addr, new) {
                 return illegal(raw);
+            }
+            match csr_addr {
+                addr::MCYCLE | addr::MCYCLEH => self.cycle_credit = steps_before,
+                addr::MINSTRET | addr::MINSTRETH => self.retired_credit = retired_before,
+                _ => {}
             }
             if is_fp_csr {
                 self.mark_fs_dirty();
@@ -540,36 +676,5 @@ fn alu32(op: AluOp, a: u64, b: u64) -> u64 {
         AluOp::Mulh => (((a as u32 as i32 as i64) * (b as u32 as i32 as i64)) >> 32) as u64,
         AluOp::Mulhsu => (((a as u32 as i32 as i128) * (b as u32 as i128)) >> 32) as u64,
         AluOp::Mulhu => (((a as u32 as u64) * (b as u32 as u64)) >> 32) as u64,
-    }
-}
-
-fn amo_compute(op: AmoOp, old: u64, operand: u64, size: u8) -> u64 {
-    if size == 4 {
-        let old = old as u32;
-        let operand = operand as u32;
-        let result = match op {
-            AmoOp::Add => old.wrapping_add(operand),
-            AmoOp::Swap => operand,
-            AmoOp::Xor => old ^ operand,
-            AmoOp::Or => old | operand,
-            AmoOp::And => old & operand,
-            AmoOp::Min => (old as i32).min(operand as i32) as u32,
-            AmoOp::Max => (old as i32).max(operand as i32) as u32,
-            AmoOp::Minu => old.min(operand),
-            AmoOp::Maxu => old.max(operand),
-        };
-        result as u64
-    } else {
-        match op {
-            AmoOp::Add => old.wrapping_add(operand),
-            AmoOp::Swap => operand,
-            AmoOp::Xor => old ^ operand,
-            AmoOp::Or => old | operand,
-            AmoOp::And => old & operand,
-            AmoOp::Min => (old as i64).min(operand as i64) as u64,
-            AmoOp::Max => (old as i64).max(operand as i64) as u64,
-            AmoOp::Minu => old.min(operand),
-            AmoOp::Maxu => old.max(operand),
-        }
     }
 }

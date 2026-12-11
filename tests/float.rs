@@ -657,13 +657,12 @@ fn fp_csr_warl_and_fcsr_layout() {
             addi(5, 0, 2),
             csrrw(0, 0x002, 5), // frm = RDN
             addi(5, 0, 7),
-            csrrw(6, 0x002, 5), // frm = 7: WARL-ignored, old=2
-            csrrs(7, 0x002, 0), // frm still 2
+            csrrw(6, 0x002, 5), // frm = 7: stored (not WARL), old=2
+            csrrs(7, 0x002, 0), // frm reads back 7
             addi(5, 0, 0x15),
             csrrw(0, 0x001, 5), // fflags = 0x15
             csrrs(8, 0x003, 0), // fcsr = frm<<5 | fflags
-            // Write fcsr with frm field 6 (invalid) and fflags 0x02:
-            // frm unchanged, fflags updated.
+            // Write fcsr with frm field 6 and fflags 0x02: both stored.
             addi(5, 0, (6 << 5) | 0x02),
             csrrw(0, 0x003, 5),
             csrrs(9, 0x003, 0),
@@ -671,9 +670,9 @@ fn fp_csr_warl_and_fcsr_layout() {
         |_, _| {},
     );
     assert_eq!(hart.regs[6], 2);
-    assert_eq!(hart.regs[7], 2);
-    assert_eq!(hart.regs[8], (2 << 5) | 0x15);
-    assert_eq!(hart.regs[9], (2 << 5) | 0x02);
+    assert_eq!(hart.regs[7], 7);
+    assert_eq!(hart.regs[8], (7 << 5) | 0x15);
+    assert_eq!(hart.regs[9], (6 << 5) | 0x02);
 }
 
 #[test]
