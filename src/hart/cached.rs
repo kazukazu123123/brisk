@@ -38,6 +38,8 @@ enum Op {
     Sw,
     Sd,
     Fence,
+    Fp,
+    PrivilegedOrAtomic,
     Other,
 }
 
@@ -132,6 +134,18 @@ impl CachedInst {
                 (op, 0, rs1, rs2, imm as i32)
             }
             Inst::Fence => (Op::Fence, 0, 0, 0, 0),
+            Inst::FpLoad { .. } | Inst::FpStore { .. } | Inst::Fp { .. } | Inst::FpFma { .. } => {
+                return Self::with_decoded(Op::Fp, decoded, offset, other);
+            }
+            Inst::Lr { .. }
+            | Inst::Sc { .. }
+            | Inst::Amo { .. }
+            | Inst::Mret
+            | Inst::Sret
+            | Inst::SfenceVma
+            | Inst::Wfi => {
+                return Self::with_decoded(Op::PrivilegedOrAtomic, decoded, offset, other);
+            }
             _ => return Self::other(decoded, offset, other),
         };
         Self::new(op, offset, rd, rs1, rs2, arg)
@@ -151,7 +165,7 @@ impl CachedInst {
     }
 
     pub(super) fn is_integer(&self) -> bool {
-        !matches!(self.op, Op::Other) && !self.is_memory()
+        !matches!(self.op, Op::Other | Op::Fp | Op::PrivilegedOrAtomic) && !self.is_memory()
     }
 
     pub(super) fn is_memory(&self) -> bool {
@@ -204,10 +218,14 @@ impl CachedInst {
     }
 
     fn other(decoded: Decoded, offset: u8, other: &mut Vec<Decoded>) -> Self {
+        Self::with_decoded(Op::Other, decoded, offset, other)
+    }
+
+    fn with_decoded(op: Op, decoded: Decoded, offset: u8, other: &mut Vec<Decoded>) -> Self {
         let index = other.len();
         other.push(decoded);
         Self {
-            op: Op::Other,
+            op,
             offset,
             regs: 0,
             arg: index as i32,
@@ -247,11 +265,9 @@ impl Hart {
             Op::Sh => self.store_cached::<2>(bus, addr(), self.regs[rs2], fast_data),
             Op::Sw => self.store_cached::<4>(bus, addr(), self.regs[rs2], fast_data),
             Op::Sd => self.store_cached::<8>(bus, addr(), self.regs[rs2], fast_data),
-            Op::Other => self.exec(
-                bus,
-                &other[inst.arg as usize],
-                inst.pc(block_pc, self.xlen_mask),
-            ),
+            Op::Fp => self.exec_fp(bus, &other[inst.arg as usize]),
+            Op::PrivilegedOrAtomic => self.exec_cold(bus, &other[inst.arg as usize]),
+            Op::Other => self.exec(&other[inst.arg as usize], inst.pc(block_pc, self.xlen_mask)),
             _ => {
                 inst.exec_integer(&mut self.regs, block_pc, self.xlen_mask);
                 Flow::Next
