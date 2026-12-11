@@ -95,6 +95,7 @@ struct Block {
     body: BlockBody,
     integer_loop: bool,
     integer_mem: bool,
+    poll_after: bool,
     other: Vec<Decoded>,
     tail_pc: u64,
     tail: BlockTail,
@@ -289,25 +290,20 @@ impl Hart {
 
     fn run_cached(&mut self, bus: &mut impl Bus, budget: u64, cache: &mut BlockCache) -> RunResult {
         let mut done = 0;
+        let mut poll_interrupts = true;
         'blocks: while done < budget {
-            let pending = self.csr.mie & self.csr.mip();
-            if self.wfi || pending != 0 {
-                if pending == 0 {
-                    return self.finish(done, Some(Exit::Wfi));
-                }
-                self.wfi = false;
-                if self.take_interrupt(pending) {
-                    continue;
+            if poll_interrupts {
+                let pending = self.csr.mie & self.csr.mip();
+                if self.wfi || pending != 0 {
+                    if pending == 0 {
+                        return self.finish(done, Some(Exit::Wfi));
+                    }
+                    self.wfi = false;
+                    if self.take_interrupt(pending) {
+                        continue;
+                    }
                 }
             }
-            if self.pc & 1 != 0 {
-                done += 1;
-                if let Some(exit) = self.enter_trap(0, self.pc, self.pc) {
-                    return self.finish(done, Some(exit));
-                }
-                continue;
-            }
-
             // Fetch a decoded block (from cache or by decoding).
             let block_pc = self.pc;
             let slot = Self::slot(block_pc);
@@ -317,6 +313,14 @@ impl Hart {
                 && b.satp == self.csr.satp
                 && b.generation == self.cache_gen)
             {
+                if block_pc & 1 != 0 {
+                    done += 1;
+                    if let Some(exit) = self.enter_trap(0, block_pc, block_pc) {
+                        return self.finish(done, Some(exit));
+                    }
+                    poll_interrupts = true;
+                    continue;
+                }
                 match self.decode_block(bus, block_pc) {
                     Ok(block) => *entry = Some(Box::new(block)),
                     Err((cause, tval)) => {
@@ -325,12 +329,14 @@ impl Hart {
                         if let Some(exit) = self.enter_trap(cause, tval, block_pc) {
                             return self.finish(done, Some(exit));
                         }
+                        poll_interrupts = true;
                         continue;
                     }
                 }
             }
             let block = entry.as_deref().expect("block present");
             let generation = self.cache_gen;
+            poll_interrupts = block.poll_after;
             let has_tail = !matches!(block.tail, BlockTail::Fallthrough);
             let body = block.body.as_slice();
             let block_steps = body.len() as u64 + u64::from(has_tail);
@@ -369,6 +375,7 @@ impl Hart {
                             // Privileged returns still use the single-instruction executor.
                             self.pc = target & self.xlen_mask;
                             done += index as u64 + 1;
+                            poll_interrupts = true;
                             continue 'blocks;
                         }
                         Flow::Wfi => {
@@ -379,6 +386,7 @@ impl Hart {
                                 self.wfi = true;
                                 return self.finish(done, Some(Exit::Wfi));
                             }
+                            poll_interrupts = true;
                             continue 'blocks;
                         }
                         Flow::Trap { cause, tval } => {
@@ -388,6 +396,7 @@ impl Hart {
                             if let Some(exit) = self.enter_trap(cause, tval, pc) {
                                 return self.finish(done, Some(exit));
                             }
+                            poll_interrupts = true;
                             continue 'blocks;
                         }
                     }
@@ -494,8 +503,10 @@ impl Hart {
         let mut cur = pc;
         let mut tail = BlockTail::Fallthrough;
         let mut tail_pc = pc;
+        let mut poll_after = false;
+        let fast_fetch = self.fast_phys(Access::Fetch);
         loop {
-            let (lo, pa) = match self.read_mem_pa(bus, cur, 2, Access::Fetch) {
+            let (lo, pa) = match self.fetch_half(bus, cur, fast_fetch) {
                 Ok((v, pa)) => (v as u16, pa),
                 Err(f) => {
                     if len == 0 {
@@ -506,7 +517,7 @@ impl Hart {
             };
             record(pa);
             let hi = if lo & 0x3 == 0x3 {
-                match self.read_mem_pa(bus, cur.wrapping_add(2), 2, Access::Fetch) {
+                match self.fetch_half(bus, cur.wrapping_add(2), fast_fetch) {
                     Ok((v, pa)) => {
                         record(pa);
                         v as u16
@@ -543,6 +554,7 @@ impl Hart {
                             insts[len] = CachedInst::lower(dec, offset, self.is32, &mut other);
                             len += 1;
                             if dec.inst.ends_block() || len == BLOCK_MAX {
+                                poll_after = matches!(dec.inst, Inst::Csr { .. });
                                 break;
                             }
                             continue;
@@ -593,11 +605,29 @@ impl Hart {
             body,
             integer_loop,
             integer_mem,
+            poll_after,
             other,
             tail_pc,
             tail,
             end_pc: cur,
         })
+    }
+
+    #[inline]
+    fn fetch_half(
+        &mut self,
+        bus: &mut impl Bus,
+        addr: u64,
+        fast_fetch: bool,
+    ) -> Result<(u64, u64), Fault> {
+        if fast_fetch {
+            let pa = addr & self.xlen_mask;
+            self.phys_read(bus, pa, 2)
+                .map(|bits| (bits, pa))
+                .map_err(|_| Fault::access(Access::Fetch, pa))
+        } else {
+            self.read_mem_pa(bus, addr, 2, Access::Fetch)
+        }
     }
 
     fn record_code_page(&mut self, page: u64) {
