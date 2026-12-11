@@ -164,6 +164,11 @@ impl CachedInst {
         inst
     }
 
+    pub(super) fn link(rd: u8) -> Self {
+        // AUIPC with an immediate of zero writes the supplied PC.
+        Self::new(Op::Auipc, 0, rd, 0, 0, 0)
+    }
+
     pub(super) fn is_integer(&self) -> bool {
         !matches!(self.op, Op::Other | Op::Fp | Op::PrivilegedOrAtomic) && !self.is_memory()
     }
@@ -330,6 +335,20 @@ impl Hart {
                 cause: fault.cause,
                 tval: fault.tval,
             },
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn repeat_integer_trace<const RV32: bool>(
+        &mut self,
+        trace: &[(CachedInst, u64)],
+        iterations: u64,
+    ) {
+        let mask = if RV32 { u32::MAX as u64 } else { u64::MAX };
+        for _ in 0..iterations {
+            for &(inst, pc) in trace {
+                inst.exec_integer(&mut self.regs, pc, mask);
+            }
         }
     }
 

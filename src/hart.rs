@@ -94,6 +94,7 @@ struct Block {
     generation: u64,
     body: BlockBody,
     integer_loop: bool,
+    trace_candidate: bool,
     integer_mem: bool,
     poll_after: bool,
     other: Vec<Decoded>,
@@ -291,6 +292,7 @@ impl Hart {
     fn run_cached(&mut self, bus: &mut impl Bus, budget: u64, cache: &mut BlockCache) -> RunResult {
         let mut done = 0;
         let mut poll_interrupts = true;
+        let mut next_trace_probe = 0;
         'blocks: while done < budget {
             if poll_interrupts {
                 let pending = self.csr.mie & self.csr.mip();
@@ -334,7 +336,7 @@ impl Hart {
                     }
                 }
             }
-            let block = entry.as_deref().expect("block present");
+            let block = cache[slot].as_deref().expect("block present");
             let generation = self.cache_gen;
             poll_interrupts = block.poll_after;
             let has_tail = !matches!(block.tail, BlockTail::Fallthrough);
@@ -360,6 +362,23 @@ impl Hart {
                 done += iterations * block_steps;
                 if done == budget {
                     break;
+                }
+            }
+            // Probe at a bounded rate. A trace can only use cached
+            // direct successors with the same fetch context.
+            if block.trace_candidate && done >= next_trace_probe && budget - done >= 512 {
+                next_trace_probe = done.saturating_add(256);
+                if let Some((trace, steps)) = self.find_integer_trace(cache, block_pc) {
+                    let iterations = (budget - done) / steps;
+                    if self.is32 {
+                        self.repeat_integer_trace::<true>(&trace, iterations);
+                    } else {
+                        self.repeat_integer_trace::<false>(&trace, iterations);
+                    }
+                    done += iterations * steps;
+                    if done == budget {
+                        break;
+                    }
                 }
             }
             // CSR writes and privilege returns end the block. No
@@ -441,6 +460,54 @@ impl Hart {
             }
         }
         self.finish(done, None)
+    }
+
+    /// Find a small closed cycle whose cached instructions can only write
+    /// integer registers. Static edges do not need a separate dispatch once
+    /// their links and original instruction counts are represented.
+    #[cold]
+    fn find_integer_trace(
+        &self,
+        cache: &BlockCache,
+        start: u64,
+    ) -> Option<(Vec<(CachedInst, u64)>, u64)> {
+        const MAX_BLOCKS: usize = 32;
+        const MAX_STEPS: u64 = 128;
+        let mut blocks = [None; MAX_BLOCKS];
+        let mut steps = 0;
+        let mut pc = start;
+        for slot in &mut blocks {
+            let block = cache[Self::slot(pc)].as_deref()?;
+            if !block.trace_candidate
+                || block.tag != pc
+                || block.generation != self.cache_gen
+                || block.satp != self.csr.satp
+                || block.priv_mode != self.priv_mode
+            {
+                return None;
+            }
+            let BlockTail::Direct { rd, target } = block.tail else {
+                return None;
+            };
+            let insts = block.body.as_slice();
+            steps += insts.len() as u64 + 1;
+            if steps > MAX_STEPS {
+                return None;
+            }
+            *slot = Some((insts, pc, rd, block.end_pc));
+            if target == start {
+                let mut trace = Vec::with_capacity(steps as usize);
+                for (insts, pc, rd, end_pc) in blocks.into_iter().flatten() {
+                    trace.extend(insts.iter().copied().map(|inst| (inst, pc)));
+                    if rd != 0 {
+                        trace.push((CachedInst::link(rd), end_pc));
+                    }
+                }
+                return (!trace.is_empty()).then_some((trace, steps));
+            }
+            pc = target;
+        }
+        None
     }
 
     #[cold]
@@ -582,9 +649,12 @@ impl Hart {
         if last_page != first_page {
             self.record_code_page(last_page);
         }
-        let integer_loop = len != 0
-            && matches!(tail, BlockTail::Direct { target, .. } if target == pc)
-            && insts[..len].iter().all(CachedInst::is_integer);
+        let integer_only = insts[..len].iter().all(CachedInst::is_integer);
+        let integer_loop = integer_only
+            && len != 0
+            && matches!(tail, BlockTail::Direct { target, .. } if target == pc);
+        let trace_candidate =
+            integer_only && matches!(tail, BlockTail::Direct { target, .. } if target != pc);
         let integer_mem = insts[..len].iter().any(CachedInst::is_memory);
         let body = if len <= INLINE_INSTS {
             BlockBody::Inline {
@@ -601,6 +671,7 @@ impl Hart {
             generation: self.cache_gen,
             body,
             integer_loop,
+            trace_candidate,
             integer_mem,
             poll_after,
             other,
