@@ -11,14 +11,14 @@
 //! up by M-mode).
 //!
 //! The TLB is a 64-entry direct-mapped cache keyed by (VPN, ASID)
-//! storing the leaf PPN, level and flags. Permission checks
+//! storing the resolved physical 4 KiB page and leaf flags. Permission checks
 //! (privilege, SUM, MXR, U bit) are re-evaluated from the cached
 //! flags on every access, and PMP is checked on the final physical
 //! address every time, so only the page-table walk is cached. The
 //! G bit is ignored: `sfence.vma` and `satp` writes flush the whole
 //! TLB (and the decoded-block cache), which is always correct.
 //! A/D bits are updated in hardware during the walk; a TLB hit
-//! whose cached flags lack A (or D for a store) re-walks.
+//! for a store whose cached flags lack D re-walks.
 
 use crate::bus::{Bus, BusError};
 use crate::csr;
@@ -104,13 +104,17 @@ const PTE_D: u64 = 1 << 7;
 
 #[derive(Clone, Copy)]
 pub(crate) struct TlbEntry {
-    vpn: u64,
-    asid: u64,
-    ppn: u64,
-    /// Page offset width in bits (12 for 4K pages; 21/30 for Sv39
-    /// superpages, 22 for an Sv32 megapage).
-    shift: u8,
+    tag: u64,
+    pa_page: u64,
     flags: u64,
+}
+
+impl TlbEntry {
+    pub(super) const EMPTY: Self = Self {
+        tag: u64::MAX,
+        pa_page: 0,
+        flags: 0,
+    };
 }
 
 pub(crate) const TLB_ENTRIES: usize = 64;
@@ -147,7 +151,7 @@ impl Hart {
     }
 
     pub(crate) fn flush_tlb(&mut self) {
-        self.tlb = [None; TLB_ENTRIES];
+        self.tlb = [TlbEntry::EMPTY; TLB_ENTRIES];
     }
 
     /// Translate `va` for an access of `size` bytes at effective
@@ -188,19 +192,22 @@ impl Hart {
         };
         let vpn = va >> 12;
         let idx = ((vpn ^ asid) as usize) & (TLB_ENTRIES - 1);
-        let pa = match self.tlb[idx] {
-            Some(e) if e.vpn == vpn && e.asid == asid => {
-                if !self.pte_permits(e.flags, access, eff) {
-                    return Err(Fault::page(access, va));
-                }
-                if e.flags & PTE_A == 0 || (access.is_store() && e.flags & PTE_D == 0) {
-                    // Cached flags lack A/D: re-walk to update them.
-                    self.walk(bus, va, access, eff, asid, idx)?
-                } else {
-                    compose_pa(e.ppn, e.shift, va)
-                }
+        // The low 27 bits encode the VPN of a canonical Sv39 address;
+        // all higher VPN bits are fixed by its sign bit. Sv32 fits in 20
+        // bits. XOR the ASID above those bits to form a collision-free tag.
+        let tag = vpn ^ (asid << 27);
+        let entry = self.tlb[idx];
+        let pa = if entry.tag == tag {
+            if !self.pte_permits(entry.flags, access, eff) {
+                return Err(Fault::page(access, va));
             }
-            _ => self.walk(bus, va, access, eff, asid, idx)?,
+            if access.is_store() && entry.flags & PTE_D == 0 {
+                self.walk(bus, va, access, eff, tag, idx)?
+            } else {
+                entry.pa_page | (va & 0xfff)
+            }
+        } else {
+            self.walk(bus, va, access, eff, tag, idx)?
         };
         if self.pmp_allowed(pa, size, access, eff) {
             Ok(pa)
@@ -263,17 +270,19 @@ impl Hart {
     /// the caller's job). Page-table accesses are S-mode accesses
     /// for PMP; PMP or bus failure during the walk is a page fault
     /// of the original access, per spec.
+    #[cold]
+    #[inline(never)]
     fn walk(
         &mut self,
         bus: &mut impl Bus,
         va: u64,
         access: Access,
         eff: Priv,
-        asid: u64,
+        tag: u64,
         tlb_idx: usize,
     ) -> Result<u64, Fault> {
         if self.is32 {
-            return self.walk_sv32(bus, va, access, eff, asid, tlb_idx);
+            return self.walk_sv32(bus, va, access, eff, tag, tlb_idx);
         }
         let mut table_pa = (self.csr.satp & ((1u64 << 44) - 1)) << 12;
         for level in (0..=2u8).rev() {
@@ -310,15 +319,13 @@ impl Hart {
                 self.walk_write(bus, pte_pa, 8, pte | want)
                     .map_err(|()| Fault::page(access, va))?;
             }
-            let shift = 12 + 9 * level;
-            self.tlb[tlb_idx] = Some(TlbEntry {
-                vpn: va >> 12,
-                asid,
-                ppn,
-                shift,
+            let pa = compose_pa(ppn, 12 + 9 * level, va);
+            self.tlb[tlb_idx] = TlbEntry {
+                tag,
+                pa_page: pa & !0xfff,
                 flags,
-            });
-            return Ok(compose_pa(ppn, shift, va));
+            };
+            return Ok(pa);
         }
         unreachable!("level 0 always returns")
     }
@@ -332,7 +339,7 @@ impl Hart {
         va: u64,
         access: Access,
         eff: Priv,
-        asid: u64,
+        tag: u64,
         tlb_idx: usize,
     ) -> Result<u64, Fault> {
         let mut table_pa = (self.csr.satp & ((1u64 << 22) - 1)) << 12;
@@ -370,15 +377,13 @@ impl Hart {
                 self.walk_write(bus, pte_pa, 4, pte | want)
                     .map_err(|()| Fault::page(access, va))?;
             }
-            let shift = 12 + 10 * level;
-            self.tlb[tlb_idx] = Some(TlbEntry {
-                vpn: va >> 12,
-                asid,
-                ppn,
-                shift,
+            let pa = compose_pa(ppn, 12 + 10 * level, va);
+            self.tlb[tlb_idx] = TlbEntry {
+                tag,
+                pa_page: pa & !0xfff,
                 flags,
-            });
-            return Ok(compose_pa(ppn, shift, va));
+            };
+            return Ok(pa);
         }
         unreachable!("level 0 always returns")
     }

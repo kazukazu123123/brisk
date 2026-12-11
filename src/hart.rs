@@ -146,7 +146,7 @@ pub struct Hart {
     /// into the set. A set bit is only a hint: the set decides.
     code_page_bloom: u64,
     cache_gen: u64,
-    tlb: [Option<TlbEntry>; TLB_ENTRIES],
+    tlb: [TlbEntry; TLB_ENTRIES],
 }
 
 /// Internal control flow from executing one instruction.
@@ -195,7 +195,7 @@ impl Hart {
             code_pages: HashSet::new(),
             code_page_bloom: 0,
             cache_gen: 0,
-            tlb: [None; TLB_ENTRIES],
+            tlb: [TlbEntry::EMPTY; TLB_ENTRIES],
         }
     }
 
