@@ -408,7 +408,7 @@ impl Hart {
                     return self.finish(budget, None);
                 }
                 done += block_steps;
-                self.pc = match block.tail {
+                let next = match block.tail {
                     BlockTail::Fallthrough => block.end_pc,
                     BlockTail::Direct { rd, target } => {
                         self.set_reg(rd, block.end_pc);
@@ -432,11 +432,8 @@ impl Hart {
                         }
                     }
                 };
-                if self.pc != block_pc
-                    || !has_tail
-                    || self.cache_gen != generation
-                    || done == budget
-                {
+                if next != block_pc || !has_tail || self.cache_gen != generation || done == budget {
+                    self.pc = next;
                     break;
                 }
                 // A branch/jump block cannot change interrupt eligibility.
