@@ -1,0 +1,11 @@
+[package]
+name = "brisk"
+version = "0.1.0"
+edition = "2024"
+description = "Fast embeddable RISC-V CPU core (RV32/RV64 IMAFDC + Zicsr + Zifencei, M/S/U modes, Sv32/Sv39 MMU, PMP)"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
