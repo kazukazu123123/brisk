@@ -6,90 +6,9 @@ use crate::decode::{AluOp, AmoOp, BranchOp, CsrOp, Decoded, Inst};
 use crate::hart::{Access, Fault, Flow, Hart, Priv};
 
 impl Hart {
-    #[inline]
-    pub(crate) fn exec(&mut self, bus: &mut impl Bus, dec: &Decoded, pc: u64) -> Flow {
+    #[inline(never)]
+    pub(super) fn exec(&mut self, dec: &Decoded, pc: u64) -> Flow {
         match dec.inst {
-            Inst::Lui { rd, imm } => {
-                self.set_reg(rd, imm);
-                Flow::Next
-            }
-            Inst::Auipc { rd, imm } => {
-                self.set_reg(rd, pc.wrapping_add(imm));
-                Flow::Next
-            }
-            Inst::Jal { rd, off } => {
-                self.set_reg(rd, pc.wrapping_add(dec.len as u64));
-                Flow::Jump(pc.wrapping_add(off as u64))
-            }
-            Inst::Jalr { rd, rs1, imm } => {
-                let target = self.regs[rs1 as usize].wrapping_add(imm as u64) & !0x1;
-                self.set_reg(rd, pc.wrapping_add(dec.len as u64));
-                Flow::Jump(target)
-            }
-            Inst::Branch { op, rs1, rs2, off } => {
-                let a = self.regs[rs1 as usize];
-                let b = self.regs[rs2 as usize];
-                // On RV32 registers hold zero-extended 32-bit
-                // values, so signed compares go through i32.
-                let taken = if self.is32 {
-                    match op {
-                        BranchOp::Eq => a == b,
-                        BranchOp::Ne => a != b,
-                        BranchOp::Lt => (a as u32 as i32) < (b as u32 as i32),
-                        BranchOp::Ge => (a as u32 as i32) >= (b as u32 as i32),
-                        BranchOp::Ltu => a < b,
-                        BranchOp::Geu => a >= b,
-                    }
-                } else {
-                    match op {
-                        BranchOp::Eq => a == b,
-                        BranchOp::Ne => a != b,
-                        BranchOp::Lt => (a as i64) < (b as i64),
-                        BranchOp::Ge => (a as i64) >= (b as i64),
-                        BranchOp::Ltu => a < b,
-                        BranchOp::Geu => a >= b,
-                    }
-                };
-                if taken {
-                    Flow::Jump(pc.wrapping_add(off as u64))
-                } else {
-                    Flow::Next
-                }
-            }
-            Inst::Load { op, rd, rs1, imm } => {
-                let addr = self.regs[rs1 as usize].wrapping_add(imm as u64);
-                match self.read_mem(bus, addr, op.size, Access::Load) {
-                    Ok(value) => {
-                        let value = if op.signed {
-                            sign_extend(value, op.size)
-                        } else {
-                            value
-                        };
-                        self.set_reg(rd, value);
-                        Flow::Next
-                    }
-                    Err(f) => Flow::Trap {
-                        cause: f.cause,
-                        tval: f.tval,
-                    },
-                }
-            }
-            Inst::Store {
-                size,
-                rs1,
-                rs2,
-                imm,
-            } => {
-                let addr = self.regs[rs1 as usize].wrapping_add(imm as u64);
-                let value = self.regs[rs2 as usize];
-                match self.write_mem(bus, addr, size, value, Access::Store) {
-                    Ok(()) => Flow::Next,
-                    Err(f) => Flow::Trap {
-                        cause: f.cause,
-                        tval: f.tval,
-                    },
-                }
-            }
             Inst::AluImm { op, rd, rs1, imm } => {
                 let a = self.regs[rs1 as usize];
                 let value = if self.is32 {
@@ -122,7 +41,6 @@ impl Hart {
                 self.set_reg(rd, alu_w(op, a, b));
                 Flow::Next
             }
-            Inst::Fence => Flow::Next,
             Inst::FenceI => {
                 self.invalidate_cache();
                 Flow::Next
@@ -142,26 +60,41 @@ impl Hart {
                 csr: csr_addr,
                 rs1,
             } => self.exec_csr(op, rd, csr_addr, rs1, dec.raw),
-            // Cold arms live in `exec_cold` so the hot dispatch
-            // (integer ALU, load/store, control flow) stays small.
-            Inst::Lr { .. }
-            | Inst::Sc { .. }
-            | Inst::Amo { .. }
-            | Inst::Mret
-            | Inst::Sret
-            | Inst::SfenceVma
-            | Inst::Wfi => self.exec_cold(bus, dec),
-            Inst::FpLoad { .. } | Inst::FpStore { .. } | Inst::Fp { .. } | Inst::FpFma { .. } => {
-                self.exec_fp(bus, dec)
+            _ => unreachable!("instruction handled by the block executor"),
+        }
+    }
+
+    #[inline]
+    pub(super) fn branch_taken(&self, op: BranchOp, rs1: u8, rs2: u8) -> bool {
+        let a = self.regs[rs1 as usize];
+        let b = self.regs[rs2 as usize];
+        // On RV32 registers hold zero-extended 32-bit
+        // values, so signed compares go through i32.
+        if self.is32 {
+            match op {
+                BranchOp::Eq => a == b,
+                BranchOp::Ne => a != b,
+                BranchOp::Lt => (a as u32 as i32) < (b as u32 as i32),
+                BranchOp::Ge => (a as u32 as i32) >= (b as u32 as i32),
+                BranchOp::Ltu => a < b,
+                BranchOp::Geu => a >= b,
+            }
+        } else {
+            match op {
+                BranchOp::Eq => a == b,
+                BranchOp::Ne => a != b,
+                BranchOp::Lt => (a as i64) < (b as i64),
+                BranchOp::Ge => (a as i64) >= (b as i64),
+                BranchOp::Ltu => a < b,
+                BranchOp::Geu => a >= b,
             }
         }
     }
 
-    /// Atomics and privilege-return/fence/wait instructions: rare
-    /// in hot loops, kept out of the inlined `exec` dispatch.
+    /// Atomics and privilege-return/fence/wait instructions.
     #[cold]
     #[inline(never)]
-    fn exec_cold(&mut self, bus: &mut impl Bus, dec: &Decoded) -> Flow {
+    pub(super) fn exec_cold(&mut self, bus: &mut impl Bus, dec: &Decoded) -> Flow {
         match dec.inst {
             Inst::Lr { rd, rs1, size } => {
                 let addr = self.regs[rs1 as usize];

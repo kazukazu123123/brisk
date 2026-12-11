@@ -1,9 +1,11 @@
 //! The hart (hardware thread) and its run loop with block cache.
 
+mod cached;
 mod exec;
 mod exec_fp;
 mod mmu;
 
+use cached::CachedInst;
 pub(crate) use mmu::{Access, Fault};
 use mmu::{TLB_ENTRIES, TlbEntry};
 
@@ -12,7 +14,7 @@ use std::collections::HashSet;
 use crate::bus::Bus;
 use crate::config::Config;
 use crate::csr::{self, Csrs};
-use crate::decode::{Decoded, decode_with};
+use crate::decode::{BranchOp, Decoded, Inst, decode_with};
 
 /// Privilege mode (U=0, S=1, M=3, matching the MPP encoding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,6 +61,25 @@ pub struct RunResult {
 
 const CACHE_SLOTS: usize = 8192;
 const BLOCK_MAX: usize = 32;
+const INLINE_INSTS: usize = 4;
+type BlockCache = [Option<Box<Block>>; CACHE_SLOTS];
+
+enum BlockBody {
+    Inline {
+        len: u8,
+        insts: [CachedInst; INLINE_INSTS],
+    },
+    Heap(Box<[CachedInst]>),
+}
+
+impl BlockBody {
+    fn as_slice(&self) -> &[CachedInst] {
+        match self {
+            Self::Inline { len, insts } => &insts[..*len as usize],
+            Self::Heap(insts) => insts,
+        }
+    }
+}
 
 struct Block {
     /// Virtual pc the block was decoded at. The cache tag also
@@ -71,10 +92,37 @@ struct Block {
     priv_mode: Priv,
     satp: u64,
     generation: u64,
-    insts: Vec<Decoded>,
-    /// Physical pages the block's bytes came from, for
-    /// self-modifying-code invalidation keyed by physical page.
-    phys_pages: Vec<u64>,
+    body: BlockBody,
+    integer_loop: bool,
+    trace_candidate: bool,
+    integer_mem: bool,
+    poll_after: bool,
+    other: Vec<Decoded>,
+    tail_pc: u64,
+    tail: BlockTail,
+    /// PC immediately after the last instruction, already wrapped to XLEN.
+    end_pc: u64,
+}
+
+/// Control transfers end a block. In particular, a direct jump's target
+/// and link address are known at decode time.
+enum BlockTail {
+    Fallthrough,
+    Direct {
+        rd: u8,
+        target: u64,
+    },
+    Indirect {
+        rd: u8,
+        rs1: u8,
+        imm: i64,
+    },
+    Branch {
+        op: BranchOp,
+        rs1: u8,
+        rs2: u8,
+        target: u64,
+    },
 }
 
 /// One RISC-V hardware thread.
@@ -109,12 +157,8 @@ pub struct Hart {
     pub halted: bool,
     /// Total instructions executed since construction/reset.
     pub steps_total: u64,
-    /// Decoded-block cache. Blocks are boxed: the run loop takes
-    /// the block out of its slot to execute it (so execution can
-    /// mutate the hart/cache) and puts it back afterwards, and
-    /// moving a pointer instead of the whole `Block` (tag fields
-    /// plus two `Vec`s) is worth roughly 2.5x on short blocks.
-    cache: Vec<Option<Box<Block>>>,
+    /// Decoded-block cache, borrowed separately from architectural state in run.
+    cache: Option<Box<BlockCache>>,
     /// Physical pages containing cached blocks.
     code_pages: HashSet<u64>,
     /// One-bit-per-page Bloom filter over `code_pages`, so the
@@ -122,7 +166,7 @@ pub struct Hart {
     /// into the set. A set bit is only a hint: the set decides.
     code_page_bloom: u64,
     cache_gen: u64,
-    tlb: [Option<TlbEntry>; TLB_ENTRIES],
+    tlb: [TlbEntry; TLB_ENTRIES],
 }
 
 /// Internal control flow from executing one instruction.
@@ -167,11 +211,11 @@ impl Hart {
             wfi: false,
             halted: false,
             steps_total: 0,
-            cache: (0..CACHE_SLOTS).map(|_| None).collect(),
+            cache: Some(Self::empty_cache()),
             code_pages: HashSet::new(),
             code_page_bloom: 0,
             cache_gen: 0,
-            tlb: [None; TLB_ENTRIES],
+            tlb: [TlbEntry::EMPTY; TLB_ENTRIES],
         }
     }
 
@@ -210,154 +254,280 @@ impl Hart {
         self.code_page_bloom = 0;
     }
 
+    fn empty_cache() -> Box<BlockCache> {
+        let entries: Box<[_]> = (0..CACHE_SLOTS).map(|_| None).collect();
+        entries
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("fixed cache length"))
+    }
+
     fn slot(pc: u64) -> usize {
-        ((pc >> 1) as usize) & (CACHE_SLOTS - 1)
+        let halfword = pc >> 1;
+        ((halfword ^ (halfword >> CACHE_SLOTS.ilog2())) as usize) & (CACHE_SLOTS - 1)
     }
 
     /// Execute up to `budget` instructions. Stops early on `wfi` with no
     /// wakeable interrupt, on `ecall`/`ebreak` with `mtvec == 0`, or on
     /// a trap with `mtvec == 0` (which also halts the hart).
     pub fn run(&mut self, bus: &mut impl Bus, budget: u64) -> RunResult {
-        let mut done: u64 = 0;
-        if self.halted {
+        if self.halted || budget == 0 {
             return RunResult {
                 steps: 0,
                 exit: None,
             };
         }
-        while done < budget {
-            // Interrupt / wfi handling between blocks.
-            let pending = self.csr.mie & self.csr.mip();
-            if self.wfi {
-                if pending != 0 {
-                    self.wfi = false;
-                } else {
-                    return self.finish(done, Some(Exit::Wfi));
-                }
-            }
-            if pending != 0 {
-                // M-target interrupts (not delegated) are taken when
-                // priv < M, or priv == M with MIE set. S-target
-                // interrupts (delegated) are taken when priv < S, or
-                // priv == S with SIE set; never while in M. The two
-                // sets are disjoint; priority decides across them.
-                let mideleg = if self.config.s { self.csr.mideleg } else { 0 };
-                let m_eligible =
-                    if self.priv_mode < Priv::M || self.csr.mstatus & csr::MSTATUS_MIE != 0 {
-                        pending & !mideleg
-                    } else {
-                        0
-                    };
-                let s_eligible = if self.priv_mode < Priv::S
-                    || (self.priv_mode == Priv::S && self.csr.mstatus & csr::MSTATUS_SIE != 0)
-                {
-                    pending & mideleg
-                } else {
-                    0
-                };
-                let eligible = m_eligible | s_eligible;
-                if eligible != 0 {
-                    let cause = interrupt_cause(eligible);
-                    if let Some(exit) = self.enter_trap(cause, 0, self.pc) {
-                        return self.finish(done, Some(exit));
-                    }
-                    continue;
-                }
-            }
-            if self.pc & 1 != 0 {
-                done += 1;
-                if let Some(exit) = self.enter_trap(0, self.pc, self.pc) {
-                    return self.finish(done, Some(exit));
-                }
-                continue;
-            }
+        // Move the table once so execution can borrow blocks without taking
+        // them out of their slots. Invalidation only changes the generation.
+        // An unwinding host Bus drops this table. A subsequent run can
+        // safely start with a new table and fresh code-page tracking.
+        let mut cache = self.cache.take().unwrap_or_else(|| {
+            self.invalidate_cache();
+            Self::empty_cache()
+        });
+        let result = if self.is32 {
+            self.run_cached::<true, _>(bus, budget, &mut cache)
+        } else {
+            self.run_cached::<false, _>(bus, budget, &mut cache)
+        };
+        self.cache = Some(cache);
+        result
+    }
 
-            // Fetch a decoded block (from cache or by decoding).
-            let block_pc = self.pc;
-            let slot = Self::slot(block_pc);
-            let cached = matches!(&self.cache[slot], Some(b) if b.tag == block_pc
-                && b.priv_mode == self.priv_mode
-                && b.satp == self.csr.satp
-                && b.generation == self.cache_gen);
-            if !cached {
-                match self.decode_block(bus, block_pc) {
-                    Ok(block) => {
-                        // Bound code_pages growth: a guest executing
-                        // from ever-new pages would otherwise grow
-                        // host memory without limit across runs.
-                        // Flushing is always correct; the block
-                        // being inserted simply re-decodes next time.
-                        if self.code_pages.len() > 16_384 {
-                            self.invalidate_cache();
-                        }
-                        for page in &block.phys_pages {
-                            self.code_pages.insert(*page);
-                            self.code_page_bloom |= code_page_bit(*page);
-                        }
-                        self.cache[slot] = Some(Box::new(block));
+    fn run_cached<const RV32: bool, B: Bus>(
+        &mut self,
+        bus: &mut B,
+        budget: u64,
+        cache: &mut BlockCache,
+    ) -> RunResult {
+        let mask = if RV32 { u32::MAX as u64 } else { u64::MAX };
+        let mut done = 0;
+        let mut poll_interrupts = true;
+        let mut next_trace_probe = 0;
+        'blocks: while done < budget {
+            if poll_interrupts {
+                let pending = self.csr.mie & self.csr.mip();
+                if self.wfi || pending != 0 {
+                    if pending == 0 {
+                        return self.finish(done, Some(Exit::Wfi));
                     }
-                    Err((cause, tval)) => {
-                        // Count the faulting instruction against the
-                        // budget, matching execution-time traps, so a
-                        // budget of 1 stops at the trap handler entry.
-                        done += 1;
-                        if let Some(exit) = self.enter_trap(cause, tval, block_pc) {
-                            return self.finish(done, Some(exit));
-                        }
+                    self.wfi = false;
+                    if self.take_interrupt(pending) {
                         continue;
                     }
                 }
             }
-            // Take the block out so execution can mutate the hart/cache.
-            let block = self.cache[slot].take().expect("block present");
-            let gen_at_start = self.cache_gen;
-            let mut pc = block_pc;
-            let mut flow = Flow::Next;
-            let mut executed_in_block = 0usize;
-            for dec in &block.insts {
-                if done >= budget {
-                    break;
-                }
-                flow = self.exec(bus, dec, pc);
-                done += 1;
-                executed_in_block += 1;
-                match flow {
-                    Flow::Next => pc = pc.wrapping_add(dec.len as u64) & self.xlen_mask,
-                    Flow::Jump(target) => {
-                        pc = target & self.xlen_mask;
-                        break;
-                    }
-                    Flow::Trap { .. } | Flow::Wfi => break,
-                }
-            }
-            let _ = executed_in_block;
-            self.pc = pc;
-            // Put the block back unless execution invalidated the cache
-            // (fence.i or a store into a code page).
-            if self.cache_gen == gen_at_start && self.cache[slot].is_none() {
-                self.cache[slot] = Some(block);
-            }
-            match flow {
-                Flow::Next | Flow::Jump(_) => {}
-                Flow::Wfi => {
-                    let pending = self.csr.mie & self.csr.mip();
-                    if pending == 0 {
-                        self.wfi = true;
-                        self.pc = pc.wrapping_add(4) & self.xlen_mask; // wfi is always 4 bytes here
-                        return self.finish(done, Some(Exit::Wfi));
-                    }
-                    // Wakeable: wfi is a nop; an enabled interrupt (if
-                    // MIE set) is taken at the top of the loop.
-                    self.pc = pc.wrapping_add(4) & self.xlen_mask;
-                }
-                Flow::Trap { cause, tval } => {
-                    if let Some(exit) = self.enter_trap(cause, tval, pc) {
+            // Fetch a decoded block (from cache or by decoding).
+            let block_pc = self.pc;
+            let slot = Self::slot(block_pc);
+            let entry = &mut cache[slot];
+            if !matches!(entry, Some(b) if b.tag == block_pc
+                && b.priv_mode == self.priv_mode
+                && b.satp == self.csr.satp
+                && b.generation == self.cache_gen)
+            {
+                if block_pc & 1 != 0 {
+                    done += 1;
+                    if let Some(exit) = self.enter_trap(0, block_pc, block_pc) {
                         return self.finish(done, Some(exit));
                     }
+                    poll_interrupts = true;
+                    continue;
                 }
+                match self.decode_block(bus, block_pc) {
+                    Ok(block) => *entry = Some(Box::new(block)),
+                    Err((cause, tval)) => {
+                        // Count the faulting fetch like an execution-time trap.
+                        done += 1;
+                        if let Some(exit) = self.enter_trap(cause, tval, block_pc) {
+                            return self.finish(done, Some(exit));
+                        }
+                        poll_interrupts = true;
+                        continue;
+                    }
+                }
+            }
+            let block = cache[slot].as_deref().expect("block present");
+            let generation = self.cache_gen;
+            poll_interrupts = block.poll_after;
+            let has_tail = !matches!(block.tail, BlockTail::Fallthrough);
+            let body = block.body.as_slice();
+            let block_steps = body.len() as u64 + u64::from(has_tail);
+            if block.integer_loop
+                && let BlockTail::Direct { rd, .. } = block.tail
+            {
+                // Nothing in this loop can touch the bus, CSRs or cache, or
+                // change interrupt eligibility. Run only whole iterations.
+                let iterations = (budget - done) / block_steps;
+                self.repeat_integer_block::<RV32>(body, block_pc, rd, block.end_pc, iterations);
+                done += iterations * block_steps;
+                if done == budget {
+                    break;
+                }
+            }
+            // Probe at a bounded rate. A trace can only use cached
+            // direct successors with the same fetch context.
+            if block.trace_candidate && done >= next_trace_probe && budget - done >= 512 {
+                next_trace_probe = done.saturating_add(256);
+                if let Some((trace, steps)) = self.find_integer_trace(cache, block_pc) {
+                    let iterations = (budget - done) / steps;
+                    self.repeat_integer_trace::<RV32>(&trace, iterations);
+                    done += iterations * steps;
+                    if done == budget {
+                        break;
+                    }
+                }
+            }
+            // CSR writes and privilege returns end the block. No
+            // instruction can change this permission during its body.
+            let fast_data = block.integer_mem && self.fast_phys(Access::Load);
+            loop {
+                let remaining = budget - done;
+                let limit = (body.len() as u64).min(remaining) as usize;
+                for (index, inst) in body[..limit].iter().enumerate() {
+                    match self.exec_cached(bus, inst, &block.other, block_pc, fast_data, mask) {
+                        Flow::Next => {}
+                        Flow::Jump(target) => {
+                            // Privileged returns still use the single-instruction executor.
+                            self.pc = target & mask;
+                            done += index as u64 + 1;
+                            poll_interrupts = true;
+                            continue 'blocks;
+                        }
+                        Flow::Wfi => {
+                            self.pc = inst.pc(block_pc, mask).wrapping_add(4) & mask;
+                            done += index as u64 + 1;
+                            if self.csr.mie & self.csr.mip() == 0 {
+                                self.wfi = true;
+                                return self.finish(done, Some(Exit::Wfi));
+                            }
+                            poll_interrupts = true;
+                            continue 'blocks;
+                        }
+                        Flow::Trap { cause, tval } => {
+                            let pc = inst.pc(block_pc, mask);
+                            self.pc = pc;
+                            done += index as u64 + 1;
+                            if let Some(exit) = self.enter_trap(cause, tval, pc) {
+                                return self.finish(done, Some(exit));
+                            }
+                            poll_interrupts = true;
+                            continue 'blocks;
+                        }
+                    }
+                }
+                if remaining < block_steps {
+                    self.pc = body
+                        .get(limit)
+                        .map_or(block.tail_pc, |inst| inst.pc(block_pc, mask));
+                    return self.finish(budget, None);
+                }
+                done += block_steps;
+                let next = match block.tail {
+                    BlockTail::Fallthrough => block.end_pc,
+                    BlockTail::Direct { rd, target } => {
+                        self.set_reg(rd, block.end_pc);
+                        target
+                    }
+                    BlockTail::Indirect { rd, rs1, imm } => {
+                        let target = self.regs[rs1 as usize].wrapping_add(imm as u64) & !1;
+                        self.set_reg(rd, block.end_pc);
+                        target & mask
+                    }
+                    BlockTail::Branch {
+                        op,
+                        rs1,
+                        rs2,
+                        target,
+                    } => {
+                        if self.branch_taken(op, rs1, rs2) {
+                            target
+                        } else {
+                            block.end_pc
+                        }
+                    }
+                };
+                if next != block_pc || !has_tail || self.cache_gen != generation || done == budget {
+                    self.pc = next;
+                    break;
+                }
+                // A branch/jump block cannot change interrupt eligibility.
+                // Stores can still invalidate its decoded bytes.
             }
         }
         self.finish(done, None)
+    }
+
+    /// Find a small closed cycle whose cached instructions can only write
+    /// integer registers. Static edges do not need a separate dispatch once
+    /// their links and original instruction counts are represented.
+    #[cold]
+    fn find_integer_trace(
+        &self,
+        cache: &BlockCache,
+        start: u64,
+    ) -> Option<(Vec<(CachedInst, u64)>, u64)> {
+        const MAX_BLOCKS: usize = 32;
+        const MAX_STEPS: u64 = 128;
+        let mut blocks = [None; MAX_BLOCKS];
+        let mut steps = 0;
+        let mut pc = start;
+        for slot in &mut blocks {
+            let block = cache[Self::slot(pc)].as_deref()?;
+            if !block.trace_candidate
+                || block.tag != pc
+                || block.generation != self.cache_gen
+                || block.satp != self.csr.satp
+                || block.priv_mode != self.priv_mode
+            {
+                return None;
+            }
+            let BlockTail::Direct { rd, target } = block.tail else {
+                return None;
+            };
+            let insts = block.body.as_slice();
+            steps += insts.len() as u64 + 1;
+            if steps > MAX_STEPS {
+                return None;
+            }
+            *slot = Some((insts, pc, rd, block.end_pc));
+            if target == start {
+                let mut trace = Vec::with_capacity(steps as usize);
+                for (insts, pc, rd, end_pc) in blocks.into_iter().flatten() {
+                    trace.extend(insts.iter().copied().map(|inst| (inst, pc)));
+                    if rd != 0 {
+                        trace.push((CachedInst::link(rd), end_pc));
+                    }
+                }
+                return (!trace.is_empty()).then_some((trace, steps));
+            }
+            pc = target;
+        }
+        None
+    }
+
+    #[cold]
+    fn take_interrupt(&mut self, pending: u64) -> bool {
+        // Delegation selects the target. Interrupts are always enabled below
+        // that target's mode, and use its global enable bit in that mode.
+        let mideleg = if self.config.s { self.csr.mideleg } else { 0 };
+        let m_eligible = if self.priv_mode < Priv::M || self.csr.mstatus & csr::MSTATUS_MIE != 0 {
+            pending & !mideleg
+        } else {
+            0
+        };
+        let s_eligible = if self.priv_mode < Priv::S
+            || (self.priv_mode == Priv::S && self.csr.mstatus & csr::MSTATUS_SIE != 0)
+        {
+            pending & mideleg
+        } else {
+            0
+        };
+        let eligible = m_eligible | s_eligible;
+        if eligible != 0 {
+            self.enter_trap(interrupt_cause(eligible), 0, self.pc);
+            return true;
+        }
+        false
     }
 
     fn finish(&mut self, done: u64, exit: Option<Exit>) -> RunResult {
@@ -377,32 +547,42 @@ impl Hart {
     /// reached.
     #[cold]
     fn decode_block(&mut self, bus: &mut impl Bus, pc: u64) -> Result<Block, (u64, u64)> {
-        let mut insts = Vec::with_capacity(16);
-        let mut phys_pages: Vec<u64> = Vec::new();
+        let mut insts = [CachedInst::EMPTY; BLOCK_MAX];
+        let mut len = 0;
+        let mut other = Vec::new();
+        // At most 32 four-byte instructions span at most two virtual
+        // pages. Each page keeps its translation throughout the fetch.
+        let mut first_page = None;
+        let mut last_page = 0;
+        let mut record = |pa: u64| {
+            let page = pa >> 12;
+            first_page.get_or_insert(page);
+            last_page = page;
+        };
         let mut cur = pc;
+        let mut tail = BlockTail::Fallthrough;
+        let mut tail_pc = pc;
+        let mut poll_after = false;
+        let fast_fetch = self.fast_phys(Access::Fetch);
         loop {
-            let (lo, pa) = match self.read_mem_pa(bus, cur, 2, Access::Fetch) {
+            let (lo, pa) = match self.fetch_half(bus, cur, fast_fetch) {
                 Ok((v, pa)) => (v as u16, pa),
                 Err(f) => {
-                    if insts.is_empty() {
+                    if len == 0 {
                         return Err((f.cause, f.tval));
                     }
                     break;
                 }
             };
-            if !phys_pages.contains(&(pa >> 12)) {
-                phys_pages.push(pa >> 12);
-            }
+            record(pa);
             let hi = if lo & 0x3 == 0x3 {
-                match self.read_mem_pa(bus, cur.wrapping_add(2), 2, Access::Fetch) {
+                match self.fetch_half(bus, cur.wrapping_add(2), fast_fetch) {
                     Ok((v, pa)) => {
-                        if !phys_pages.contains(&(pa >> 12)) {
-                            phys_pages.push(pa >> 12);
-                        }
+                        record(pa);
                         v as u16
                     }
                     Err(f) => {
-                        if insts.is_empty() {
+                        if len == 0 {
                             return Err((f.cause, f.tval));
                         }
                         break;
@@ -413,15 +593,37 @@ impl Hart {
             };
             match decode_with(lo, hi, &self.config) {
                 Some(dec) => {
-                    let ends = dec.inst.ends_block();
+                    let inst_pc = cur;
                     cur = cur.wrapping_add(dec.len as u64) & self.xlen_mask;
-                    insts.push(dec);
-                    if ends || insts.len() >= BLOCK_MAX {
-                        break;
-                    }
+                    let target = |off: i64| inst_pc.wrapping_add(off as u64) & self.xlen_mask;
+                    tail = match dec.inst {
+                        Inst::Jal { rd, off } => BlockTail::Direct {
+                            rd,
+                            target: target(off),
+                        },
+                        Inst::Jalr { rd, rs1, imm } => BlockTail::Indirect { rd, rs1, imm },
+                        Inst::Branch { op, rs1, rs2, off } => BlockTail::Branch {
+                            op,
+                            rs1,
+                            rs2,
+                            target: target(off),
+                        },
+                        _ => {
+                            let offset = inst_pc.wrapping_sub(pc) as u8;
+                            insts[len] = CachedInst::lower(dec, offset, self.is32, &mut other);
+                            len += 1;
+                            if dec.inst.ends_block() || len == BLOCK_MAX {
+                                poll_after = matches!(dec.inst, Inst::Csr { .. });
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    tail_pc = inst_pc;
+                    break;
                 }
                 None => {
-                    if insts.is_empty() {
+                    if len == 0 {
                         let raw = if lo & 0x3 == 0x3 {
                             (hi as u32) << 16 | lo as u32
                         } else {
@@ -433,14 +635,67 @@ impl Hart {
                 }
             }
         }
+        // Bound tracking for a guest executing from ever-new pages.
+        if self.code_pages.len() > 16_384 {
+            self.invalidate_cache();
+        }
+        let first_page = first_page.expect("successful block has a fetched page");
+        self.record_code_page(first_page);
+        if last_page != first_page {
+            self.record_code_page(last_page);
+        }
+        let integer_only = insts[..len].iter().all(CachedInst::is_integer);
+        let integer_loop = integer_only
+            && len != 0
+            && matches!(tail, BlockTail::Direct { target, .. } if target == pc);
+        let trace_candidate =
+            integer_only && matches!(tail, BlockTail::Direct { target, .. } if target != pc);
+        let integer_mem = insts[..len].iter().any(CachedInst::is_memory);
+        let body = if len <= INLINE_INSTS {
+            BlockBody::Inline {
+                len: len as u8,
+                insts: insts[..INLINE_INSTS].try_into().unwrap(),
+            }
+        } else {
+            BlockBody::Heap(insts[..len].into())
+        };
         Ok(Block {
             tag: pc,
             priv_mode: self.priv_mode,
             satp: self.csr.satp,
             generation: self.cache_gen,
-            insts,
-            phys_pages,
+            body,
+            integer_loop,
+            trace_candidate,
+            integer_mem,
+            poll_after,
+            other,
+            tail_pc,
+            tail,
+            end_pc: cur,
         })
+    }
+
+    #[inline]
+    fn fetch_half(
+        &mut self,
+        bus: &mut impl Bus,
+        addr: u64,
+        fast_fetch: bool,
+    ) -> Result<(u64, u64), Fault> {
+        if fast_fetch {
+            let pa = addr & self.xlen_mask;
+            self.phys_read(bus, pa, 2)
+                .map(|bits| (bits, pa))
+                .map_err(|_| Fault::access(Access::Fetch, pa))
+        } else {
+            self.read_mem_pa(bus, addr, 2, Access::Fetch)
+        }
+    }
+
+    fn record_code_page(&mut self, page: u64) {
+        self.code_pages.insert(page);
+        self.code_page_bloom |= code_page_bit(page);
     }
 
     /// Enter a trap, delegating to S-mode when the config enables S,
@@ -661,12 +916,15 @@ pub(crate) fn code_page_bit(page: u64) -> u64 {
 #[inline]
 pub(crate) fn ram_read(bus: &mut impl Bus, addr: u64, size: u8) -> Option<u64> {
     let (slice, base) = bus.ram()?;
-    let off = addr.checked_sub(base)? as usize;
-    let end = off.checked_add(size as usize)?;
-    let bytes = slice.get(off..end)?;
-    let mut buf = [0u8; 8];
-    buf[..size as usize].copy_from_slice(bytes);
-    Some(u64::from_le_bytes(buf))
+    let off = usize::try_from(addr.checked_sub(base)?).ok()?;
+    let bytes = slice.get(off..)?;
+    Some(match size {
+        1 => *bytes.first()? as u64,
+        2 => u16::from_le_bytes(*bytes.first_chunk()?) as u64,
+        4 => u32::from_le_bytes(*bytes.first_chunk()?) as u64,
+        8 => u64::from_le_bytes(*bytes.first_chunk()?),
+        _ => unreachable!("unsupported bus access size"),
+    })
 }
 
 #[inline]
@@ -674,17 +932,29 @@ pub(crate) fn ram_write(bus: &mut impl Bus, addr: u64, size: u8, value: u64) -> 
     let Some((slice, base)) = bus.ram() else {
         return false;
     };
-    let Some(off) = addr.checked_sub(base).map(|v| v as usize) else {
+    let Some(off) = addr
+        .checked_sub(base)
+        .and_then(|off| usize::try_from(off).ok())
+    else {
         return false;
     };
-    let Some(end) = off.checked_add(size as usize) else {
+    let Some(bytes) = slice.get_mut(off..) else {
         return false;
     };
-    let Some(bytes) = slice.get_mut(off..end) else {
-        return false;
-    };
-    bytes.copy_from_slice(&value.to_le_bytes()[..size as usize]);
-    true
+    match size {
+        1 => bytes.first_mut().map(|dst| *dst = value as u8),
+        2 => bytes
+            .first_chunk_mut()
+            .map(|dst| *dst = (value as u16).to_le_bytes()),
+        4 => bytes
+            .first_chunk_mut()
+            .map(|dst| *dst = (value as u32).to_le_bytes()),
+        8 => bytes
+            .first_chunk_mut()
+            .map(|dst| *dst = value.to_le_bytes()),
+        _ => unreachable!("unsupported bus access size"),
+    }
+    .is_some()
 }
 
 /// Highest-priority pending interrupt cause (spec order for M-mode:

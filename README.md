@@ -72,3 +72,5 @@ forms) take the slots RV64 uses for `c.ld`/`c.sd`.
 ## Benchmark
 
 `cargo run --release --example bench`
+
+Run the expanded suite with `cargo run --release --example bench_workloads`.
