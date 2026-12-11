@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use crate::bus::Bus;
 use crate::config::Config;
 use crate::csr::{self, Csrs};
-use crate::decode::{Decoded, decode_with};
+use crate::decode::{Decoded, Inst, decode_with};
 
 /// Privilege mode (U=0, S=1, M=3, matching the MPP encoding).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +72,7 @@ struct Block {
     satp: u64,
     generation: u64,
     insts: Vec<Decoded>,
+    can_repeat: bool,
     /// Physical pages the block's bytes came from, for
     /// self-modifying-code invalidation keyed by physical page.
     phys_pages: Vec<u64>,
@@ -293,41 +294,55 @@ impl Hart {
                 }
             }
             let block = entry.as_deref().expect("block present");
-            let limit = (block.insts.len() as u64).min(budget - done) as usize;
-            let mut insts = block.insts[..limit].iter();
-            let mut pc = block_pc;
-            let mut flow = Flow::Next;
-            for dec in insts.by_ref() {
-                flow = self.exec(bus, dec, pc);
+            let generation = self.cache_gen;
+            loop {
+                let limit = (block.insts.len() as u64).min(budget - done) as usize;
+                let mut insts = block.insts[..limit].iter();
+                let mut pc = block_pc;
+                let mut flow = Flow::Next;
+                for dec in insts.by_ref() {
+                    flow = self.exec(bus, dec, pc);
+                    match flow {
+                        Flow::Next => pc = pc.wrapping_add(dec.len as u64) & self.xlen_mask,
+                        Flow::Jump(target) => {
+                            pc = target & self.xlen_mask;
+                            break;
+                        }
+                        Flow::Trap { .. } | Flow::Wfi => break,
+                    }
+                }
+                done += (limit - insts.len()) as u64;
+                self.pc = pc;
                 match flow {
-                    Flow::Next => pc = pc.wrapping_add(dec.len as u64) & self.xlen_mask,
-                    Flow::Jump(target) => {
-                        pc = target & self.xlen_mask;
-                        break;
+                    Flow::Jump(_)
+                        if block.can_repeat
+                            && pc == block_pc
+                            && self.cache_gen == generation
+                            && done < budget =>
+                    {
+                        // A branch/jump block cannot change interrupt eligibility.
+                        // Stores can still invalidate its decoded bytes.
+                        continue;
                     }
-                    Flow::Trap { .. } | Flow::Wfi => break,
-                }
-            }
-            done += (limit - insts.len()) as u64;
-            self.pc = pc;
-            match flow {
-                Flow::Next | Flow::Jump(_) => {}
-                Flow::Wfi => {
-                    let pending = self.csr.mie & self.csr.mip();
-                    if pending == 0 {
-                        self.wfi = true;
-                        self.pc = pc.wrapping_add(4) & self.xlen_mask; // wfi is always 4 bytes here
-                        return self.finish(done, Some(Exit::Wfi));
+                    Flow::Next | Flow::Jump(_) => {}
+                    Flow::Wfi => {
+                        let pending = self.csr.mie & self.csr.mip();
+                        if pending == 0 {
+                            self.wfi = true;
+                            self.pc = pc.wrapping_add(4) & self.xlen_mask; // wfi is always 4 bytes here
+                            return self.finish(done, Some(Exit::Wfi));
+                        }
+                        // Wakeable: wfi is a nop; an enabled interrupt (if
+                        // MIE set) is taken at the top of the loop.
+                        self.pc = pc.wrapping_add(4) & self.xlen_mask;
                     }
-                    // Wakeable: wfi is a nop; an enabled interrupt (if
-                    // MIE set) is taken at the top of the loop.
-                    self.pc = pc.wrapping_add(4) & self.xlen_mask;
-                }
-                Flow::Trap { cause, tval } => {
-                    if let Some(exit) = self.enter_trap(cause, tval, pc) {
-                        return self.finish(done, Some(exit));
+                    Flow::Trap { cause, tval } => {
+                        if let Some(exit) = self.enter_trap(cause, tval, pc) {
+                            return self.finish(done, Some(exit));
+                        }
                     }
                 }
+                break;
             }
         }
         self.finish(done, None)
@@ -431,12 +446,17 @@ impl Hart {
                 }
             }
         }
+        let can_repeat = matches!(
+            insts.last().map(|dec| dec.inst),
+            Some(Inst::Jal { .. } | Inst::Jalr { .. } | Inst::Branch { .. })
+        );
         Ok(Block {
             tag: pc,
             priv_mode: self.priv_mode,
             satp: self.csr.satp,
             generation: self.cache_gen,
             insts,
+            can_repeat,
             phys_pages,
         })
     }
