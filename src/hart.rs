@@ -109,11 +109,7 @@ pub struct Hart {
     pub halted: bool,
     /// Total instructions executed since construction/reset.
     pub steps_total: u64,
-    /// Decoded-block cache. Blocks are boxed: the run loop takes
-    /// the block out of its slot to execute it (so execution can
-    /// mutate the hart/cache) and puts it back afterwards, and
-    /// moving a pointer instead of the whole `Block` (tag fields
-    /// plus two `Vec`s) is worth roughly 2.5x on short blocks.
+    /// Decoded-block cache, borrowed separately from architectural state in run.
     cache: Vec<Option<Box<Block>>>,
     /// Physical pages containing cached blocks.
     code_pages: HashSet<u64>,
@@ -218,49 +214,41 @@ impl Hart {
     /// wakeable interrupt, on `ecall`/`ebreak` with `mtvec == 0`, or on
     /// a trap with `mtvec == 0` (which also halts the hart).
     pub fn run(&mut self, bus: &mut impl Bus, budget: u64) -> RunResult {
-        let mut done: u64 = 0;
-        if self.halted {
+        if self.halted || budget == 0 {
             return RunResult {
                 steps: 0,
                 exit: None,
             };
         }
+        // Move the table once so execution can borrow blocks without taking
+        // them out of their slots. Invalidation only changes the generation.
+        let mut cache = std::mem::take(&mut self.cache);
+        // If a host Bus panicked during the previous run, its table was dropped
+        // during unwinding. Rebuild it before executing again.
+        if cache.is_empty() {
+            self.invalidate_cache();
+            cache.resize_with(CACHE_SLOTS, || None);
+        }
+        let result = self.run_cached(bus, budget, &mut cache);
+        self.cache = cache;
+        result
+    }
+
+    fn run_cached(
+        &mut self,
+        bus: &mut impl Bus,
+        budget: u64,
+        cache: &mut [Option<Box<Block>>],
+    ) -> RunResult {
+        let mut done = 0;
         while done < budget {
-            // Interrupt / wfi handling between blocks.
             let pending = self.csr.mie & self.csr.mip();
-            if self.wfi {
-                if pending != 0 {
-                    self.wfi = false;
-                } else {
+            if self.wfi || pending != 0 {
+                if pending == 0 {
                     return self.finish(done, Some(Exit::Wfi));
                 }
-            }
-            if pending != 0 {
-                // M-target interrupts (not delegated) are taken when
-                // priv < M, or priv == M with MIE set. S-target
-                // interrupts (delegated) are taken when priv < S, or
-                // priv == S with SIE set; never while in M. The two
-                // sets are disjoint; priority decides across them.
-                let mideleg = if self.config.s { self.csr.mideleg } else { 0 };
-                let m_eligible =
-                    if self.priv_mode < Priv::M || self.csr.mstatus & csr::MSTATUS_MIE != 0 {
-                        pending & !mideleg
-                    } else {
-                        0
-                    };
-                let s_eligible = if self.priv_mode < Priv::S
-                    || (self.priv_mode == Priv::S && self.csr.mstatus & csr::MSTATUS_SIE != 0)
-                {
-                    pending & mideleg
-                } else {
-                    0
-                };
-                let eligible = m_eligible | s_eligible;
-                if eligible != 0 {
-                    let cause = interrupt_cause(eligible);
-                    if let Some(exit) = self.enter_trap(cause, 0, self.pc) {
-                        return self.finish(done, Some(exit));
-                    }
+                self.wfi = false;
+                if self.take_interrupt(pending) {
                     continue;
                 }
             }
@@ -275,18 +263,16 @@ impl Hart {
             // Fetch a decoded block (from cache or by decoding).
             let block_pc = self.pc;
             let slot = Self::slot(block_pc);
-            let cached = matches!(&self.cache[slot], Some(b) if b.tag == block_pc
+            let entry = &mut cache[slot];
+            if !matches!(entry, Some(b) if b.tag == block_pc
                 && b.priv_mode == self.priv_mode
                 && b.satp == self.csr.satp
-                && b.generation == self.cache_gen);
-            if !cached {
+                && b.generation == self.cache_gen)
+            {
                 match self.decode_block(bus, block_pc) {
                     Ok(block) => {
-                        // Bound code_pages growth: a guest executing
-                        // from ever-new pages would otherwise grow
-                        // host memory without limit across runs.
-                        // Flushing is always correct; the block
-                        // being inserted simply re-decodes next time.
+                        // Bound code_pages growth across runs. This also makes
+                        // the new block decode again the next time it is used.
                         if self.code_pages.len() > 16_384 {
                             self.invalidate_cache();
                         }
@@ -294,12 +280,10 @@ impl Hart {
                             self.code_pages.insert(*page);
                             self.code_page_bloom |= code_page_bit(*page);
                         }
-                        self.cache[slot] = Some(Box::new(block));
+                        *entry = Some(Box::new(block));
                     }
                     Err((cause, tval)) => {
-                        // Count the faulting instruction against the
-                        // budget, matching execution-time traps, so a
-                        // budget of 1 stops at the trap handler entry.
+                        // Count the faulting fetch like an execution-time trap.
                         done += 1;
                         if let Some(exit) = self.enter_trap(cause, tval, block_pc) {
                             return self.finish(done, Some(exit));
@@ -308,19 +292,13 @@ impl Hart {
                     }
                 }
             }
-            // Take the block out so execution can mutate the hart/cache.
-            let block = self.cache[slot].take().expect("block present");
-            let gen_at_start = self.cache_gen;
+            let block = entry.as_deref().expect("block present");
+            let limit = (block.insts.len() as u64).min(budget - done) as usize;
+            let mut insts = block.insts[..limit].iter();
             let mut pc = block_pc;
             let mut flow = Flow::Next;
-            let mut executed_in_block = 0usize;
-            for dec in &block.insts {
-                if done >= budget {
-                    break;
-                }
+            for dec in insts.by_ref() {
                 flow = self.exec(bus, dec, pc);
-                done += 1;
-                executed_in_block += 1;
                 match flow {
                     Flow::Next => pc = pc.wrapping_add(dec.len as u64) & self.xlen_mask,
                     Flow::Jump(target) => {
@@ -330,13 +308,8 @@ impl Hart {
                     Flow::Trap { .. } | Flow::Wfi => break,
                 }
             }
-            let _ = executed_in_block;
+            done += (limit - insts.len()) as u64;
             self.pc = pc;
-            // Put the block back unless execution invalidated the cache
-            // (fence.i or a store into a code page).
-            if self.cache_gen == gen_at_start && self.cache[slot].is_none() {
-                self.cache[slot] = Some(block);
-            }
             match flow {
                 Flow::Next | Flow::Jump(_) => {}
                 Flow::Wfi => {
@@ -358,6 +331,31 @@ impl Hart {
             }
         }
         self.finish(done, None)
+    }
+
+    #[cold]
+    fn take_interrupt(&mut self, pending: u64) -> bool {
+        // Delegation selects the target. Interrupts are always enabled below
+        // that target's mode, and use its global enable bit in that mode.
+        let mideleg = if self.config.s { self.csr.mideleg } else { 0 };
+        let m_eligible = if self.priv_mode < Priv::M || self.csr.mstatus & csr::MSTATUS_MIE != 0 {
+            pending & !mideleg
+        } else {
+            0
+        };
+        let s_eligible = if self.priv_mode < Priv::S
+            || (self.priv_mode == Priv::S && self.csr.mstatus & csr::MSTATUS_SIE != 0)
+        {
+            pending & mideleg
+        } else {
+            0
+        };
+        let eligible = m_eligible | s_eligible;
+        if eligible != 0 {
+            self.enter_trap(interrupt_cause(eligible), 0, self.pc);
+            return true;
+        }
+        false
     }
 
     fn finish(&mut self, done: u64, exit: Option<Exit>) -> RunResult {
