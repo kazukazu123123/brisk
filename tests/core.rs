@@ -833,3 +833,31 @@ fn machine_target_interrupt_takes_priority_over_supervisor_target() {
     assert_eq!(hart.csr.mcause, (1 << 63) | 1);
     assert_eq!((hart.csr.mepc, hart.csr.scause), (0, 0));
 }
+
+#[test]
+fn colliding_blocks_replace_body_tail_and_context_at_budget_boundaries() {
+    let mut bus = RamBus::new();
+    let mut hart = Hart::new(0, 0);
+    // Both starting PCs hash to slot zero. Alternate a long heap-backed
+    // body and an inline body, including one mid-block budget boundary.
+    let other = 0x4002;
+    let mut long = vec![addi(1, 1, 1); 10];
+    long.push(i(0x67, 0, 0, 2, 0));
+    bus.load(0, &long);
+    bus.load(other, &[addi(1, 1, 7), i(0x67, 0, 0, 0, 0)]);
+    hart.regs[2] = other as u64;
+    for n in 1..=50 {
+        assert_eq!(hart.run(&mut bus, 11).steps, 11);
+        assert_eq!(hart.pc, other as u64);
+        assert_eq!(hart.run(&mut bus, 2).steps, 2);
+        assert_eq!(hart.pc, 0);
+        assert_eq!(hart.regs[1], 17 * n);
+    }
+    bus.load(other, &[addi(1, 1, 9)]);
+    hart.invalidate_cache();
+    assert_eq!(hart.run(&mut bus, 12).steps, 12);
+    assert_eq!(hart.pc, other as u64 + 4);
+    assert_eq!(hart.regs[1], 50 * 17 + 19);
+    assert_eq!(hart.run(&mut bus, 1).steps, 1);
+    assert_eq!(hart.pc, 0);
+}
