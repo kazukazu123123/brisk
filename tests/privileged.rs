@@ -493,8 +493,8 @@ fn pmp_no_match_denies_s_fetch_and_walk() {
     let mut hart = Hart::new(0, 0x1000);
     hart.priv_mode = Priv::S;
     assert_eq!(hart.run(&mut bus, 100).exit, Some(Exit::Trap(1)));
-    // Sv39 with no PMP: the page-table walk itself is denied, which
-    // surfaces as a page fault of the original access.
+    // PMP denial during the Sv39 walk also reports an access fault
+    // of the original fetch.
     let mut bus = RamBus::new();
     let mut pt = Pt::new();
     pt.map(&mut bus, VA_CODE, PA_CODE, V | R | X | A);
@@ -502,7 +502,7 @@ fn pmp_no_match_denies_s_fetch_and_walk() {
     let mut hart = Hart::new(0, VA_CODE);
     hart.priv_mode = Priv::S;
     enable_sv39(&mut hart);
-    assert_eq!(hart.run(&mut bus, 100).exit, Some(Exit::Trap(12)));
+    assert_eq!(hart.run(&mut bus, 100).exit, Some(Exit::Trap(1)));
 }
 
 #[test]

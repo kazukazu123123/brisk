@@ -37,7 +37,7 @@ enum Op {
     Sh,
     Sw,
     Sd,
-    Fence,
+    Nop,
     Fp,
     PrivilegedOrAtomic,
     Other,
@@ -54,7 +54,7 @@ pub(super) struct CachedInst {
 
 impl CachedInst {
     pub(super) const EMPTY: Self = Self {
-        op: Op::Fence,
+        op: Op::Nop,
         offset: 0,
         regs: 0,
         arg: 0,
@@ -133,7 +133,6 @@ impl CachedInst {
                 };
                 (op, 0, rs1, rs2, imm as i32)
             }
-            Inst::Fence => (Op::Fence, 0, 0, 0, 0),
             Inst::FpLoad { .. } | Inst::FpStore { .. } | Inst::Fp { .. } | Inst::FpFma { .. } => {
                 return Self::with_decoded(Op::Fp, decoded, offset, other);
             }
@@ -159,7 +158,7 @@ impl CachedInst {
             arg,
         };
         if rd == 0 && inst.is_integer() {
-            inst.op = Op::Fence;
+            inst.op = Op::Nop;
         }
         inst
     }
@@ -216,7 +215,7 @@ impl CachedInst {
             Op::Sll => regs[rs1].wrapping_shl(regs[rs2] as u32),
             Op::Srl => regs[rs1].wrapping_shr(regs[rs2] as u32),
             Op::Sra => (regs[rs1] as i64).wrapping_shr(regs[rs2] as u32) as u64,
-            Op::Fence => return,
+            Op::Nop => return,
             _ => unreachable!("register-only instruction"),
         };
         regs[rd] = result & mask;
@@ -253,6 +252,8 @@ impl Hart {
         block_pc: u64,
         fast_data: bool,
         mask: u64,
+        steps_before: u64,
+        retired_before: u64,
     ) -> Flow {
         let regs = inst.regs as usize;
         let rd = (regs & 31) as u8;
@@ -273,7 +274,13 @@ impl Hart {
             Op::Sd => self.store_cached::<8>(bus, addr(), self.regs[rs2], fast_data, mask),
             Op::Fp => self.exec_fp(bus, &other[inst.arg as usize]),
             Op::PrivilegedOrAtomic => self.exec_cold(bus, &other[inst.arg as usize]),
-            Op::Other => self.exec(&other[inst.arg as usize], inst.pc(block_pc, mask)),
+            Op::Other => self.exec(
+                bus,
+                &other[inst.arg as usize],
+                inst.pc(block_pc, mask),
+                steps_before,
+                retired_before,
+            ),
             _ => {
                 inst.exec_integer(&mut self.regs, block_pc, mask);
                 Flow::Next

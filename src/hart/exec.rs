@@ -24,41 +24,18 @@ impl Hart {
                 self.set_reg(rd, pc.wrapping_add(imm));
                 Flow::Next
             }
-            Inst::Jal { rd, off } => {
-                self.set_reg(rd, pc.wrapping_add(dec.len as u64));
-                Flow::Jump(pc.wrapping_add(off as u64))
-            }
+            Inst::Jal { rd, off } => self.jump(
+                pc.wrapping_add(off as u64),
+                rd,
+                pc.wrapping_add(dec.len as u64),
+            ),
             Inst::Jalr { rd, rs1, imm } => {
                 let target = self.regs[rs1 as usize].wrapping_add(imm as u64) & !0x1;
-                self.set_reg(rd, pc.wrapping_add(dec.len as u64));
-                Flow::Jump(target)
+                self.jump(target, rd, pc.wrapping_add(dec.len as u64))
             }
             Inst::Branch { op, rs1, rs2, off } => {
-                let a = self.regs[rs1 as usize];
-                let b = self.regs[rs2 as usize];
-                // On RV32 registers hold zero-extended 32-bit
-                // values, so signed compares go through i32.
-                let taken = if self.is32 {
-                    match op {
-                        BranchOp::Eq => a == b,
-                        BranchOp::Ne => a != b,
-                        BranchOp::Lt => (a as u32 as i32) < (b as u32 as i32),
-                        BranchOp::Ge => (a as u32 as i32) >= (b as u32 as i32),
-                        BranchOp::Ltu => a < b,
-                        BranchOp::Geu => a >= b,
-                    }
-                } else {
-                    match op {
-                        BranchOp::Eq => a == b,
-                        BranchOp::Ne => a != b,
-                        BranchOp::Lt => (a as i64) < (b as i64),
-                        BranchOp::Ge => (a as i64) >= (b as i64),
-                        BranchOp::Ltu => a < b,
-                        BranchOp::Geu => a >= b,
-                    }
-                };
-                if taken {
-                    Flow::Jump(pc.wrapping_add(off as u64))
+                if self.branch_taken(op, rs1, rs2) {
+                    self.jump(pc.wrapping_add(off as u64), 0, 0)
                 } else {
                     Flow::Next
                 }
@@ -168,11 +145,51 @@ impl Hart {
         }
     }
 
+    #[inline]
+    pub(super) fn branch_taken(&self, op: BranchOp, rs1: u8, rs2: u8) -> bool {
+        let a = self.regs[rs1 as usize];
+        let b = self.regs[rs2 as usize];
+        // On RV32 registers hold zero-extended 32-bit
+        // values, so signed compares go through i32.
+        if self.is32 {
+            match op {
+                BranchOp::Eq => a == b,
+                BranchOp::Ne => a != b,
+                BranchOp::Lt => (a as u32 as i32) < (b as u32 as i32),
+                BranchOp::Ge => (a as u32 as i32) >= (b as u32 as i32),
+                BranchOp::Ltu => a < b,
+                BranchOp::Geu => a >= b,
+            }
+        } else {
+            match op {
+                BranchOp::Eq => a == b,
+                BranchOp::Ne => a != b,
+                BranchOp::Lt => (a as i64) < (b as i64),
+                BranchOp::Ge => (a as i64) >= (b as i64),
+                BranchOp::Ltu => a < b,
+                BranchOp::Geu => a >= b,
+            }
+        }
+    }
+
+    pub(super) fn jump(&mut self, target: u64, rd: u8, link: u64) -> Flow {
+        let target = target & self.xlen_mask;
+        if target & self.inst_alignment_mask() != 0 {
+            Flow::Trap {
+                cause: 0,
+                tval: target,
+            }
+        } else {
+            self.set_reg(rd, link);
+            Flow::Jump(target)
+        }
+    }
+
     /// Atomics and privilege-return/fence/wait instructions: rare
     /// in hot loops, kept out of the inlined `exec` dispatch.
     #[cold]
     #[inline(never)]
-    fn exec_cold(&mut self, bus: &mut impl Bus, dec: &Decoded) -> Flow {
+    pub(super) fn exec_cold(&mut self, bus: &mut impl Bus, dec: &Decoded) -> Flow {
         match dec.inst {
             Inst::Lr {
                 rd,
@@ -415,32 +432,21 @@ impl Hart {
         if is_fp_csr && (!self.config.f || self.fs_off()) {
             return illegal(raw);
         }
-        let Some(stored) = self.csr.read(csr_addr) else {
+        if matches!(
+            csr_addr,
+            addr::MCYCLE
+                | addr::CYCLE
+                | addr::MINSTRET
+                | addr::INSTRET
+                | addr::MCYCLEH
+                | addr::CYCLEH
+                | addr::MINSTRETH
+                | addr::INSTRETH
+        ) {
+            self.account_counters(steps_before, retired_before);
+        }
+        let Some(old) = self.csr.read(csr_addr) else {
             return illegal(raw);
-        };
-        // mcycle/minstret are folded in at the end of the run; a
-        // guest reading them mid-run must see this run's progress
-        // (excluding the CSR instruction itself, not yet retired).
-        let old = match csr_addr {
-            addr::MCYCLE | addr::CYCLE => {
-                stored.wrapping_add(steps_before.wrapping_sub(self.cycle_credit))
-            }
-            addr::MINSTRET | addr::INSTRET => {
-                stored.wrapping_add(retired_before.wrapping_sub(self.retired_credit))
-            }
-            addr::MCYCLEH | addr::CYCLEH => {
-                self.csr
-                    .mcycle
-                    .wrapping_add(steps_before.wrapping_sub(self.cycle_credit))
-                    >> 32
-            }
-            addr::MINSTRETH | addr::INSTRETH => {
-                self.csr
-                    .minstret
-                    .wrapping_add(retired_before.wrapping_sub(self.retired_credit))
-                    >> 32
-            }
-            _ => stored,
         };
         let (src, write) = match op {
             CsrOp::Rw => (self.regs[rs1 as usize], true),
@@ -460,12 +466,17 @@ impl Hart {
                 CsrOp::Rs | CsrOp::Rsi => old | src,
                 CsrOp::Rc | CsrOp::Rci => old & !src,
             };
+            if csr_addr == addr::MCOUNTINHIBIT {
+                // The write takes effect after this instruction retires.
+                self.account_counters(steps_before + 1, retired_before + 1);
+            }
             if !self.csr.write(csr_addr, new) {
                 return illegal(raw);
             }
             match csr_addr {
-                addr::MCYCLE | addr::MCYCLEH => self.cycle_credit = steps_before,
-                addr::MINSTRET | addr::MINSTRETH => self.retired_credit = retired_before,
+                // An explicit write overrides this instruction's implicit increment.
+                addr::MCYCLE | addr::MCYCLEH => self.cycle_credit = steps_before + 1,
+                addr::MINSTRET | addr::MINSTRETH => self.retired_credit = retired_before + 1,
                 _ => {}
             }
             if is_fp_csr {

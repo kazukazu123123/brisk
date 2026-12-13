@@ -271,12 +271,11 @@ const PA_DATA: u64 = 0x2_1000;
 const VA_CODE: u64 = 0x1_0000_0000;
 const VA_DATA: u64 = 0x1_0000_1000;
 
-/// Bus whose atomic OR first applies a "concurrent software" PTE
-/// update (setting RSW bit 8), simulating another hart updating the
-/// PTE between brisk's walk read and its A/D write-back. A plain
-/// write-back of the stale PTE would clobber the RSW bit.
+/// Simulate a concurrent RSW update between the walk's read and
+/// its first compare-exchange.
 struct RacyPteBus {
     inner: RamBus,
+    comparisons: u32,
 }
 impl Bus for RacyPteBus {
     fn read(&mut self, addr: u64, size: u8) -> Result<u64, BusError> {
@@ -285,21 +284,19 @@ impl Bus for RacyPteBus {
     fn write(&mut self, addr: u64, size: u8, value: u64) -> Result<(), BusError> {
         self.inner.write(addr, size, value)
     }
-    fn atomic_rmw(
+    fn compare_exchange(
         &mut self,
         addr: u64,
         size: u8,
-        op: AtomicOp,
-        operand: u64,
-        _order: MemOrder,
-    ) -> Result<u64, BusError> {
-        // Concurrent software update lands first.
-        let cur = self.inner.read(addr, size)?;
-        self.inner.write(addr, size, cur | (1 << 8))?;
-        let old = self.inner.read(addr, size)?;
-        self.inner
-            .write(addr, size, op.compute(old, operand, size))?;
-        Ok(old)
+        expected: u64,
+        value: u64,
+    ) -> Result<bool, BusError> {
+        if self.comparisons == 0 {
+            let current = self.inner.read(addr, size)?;
+            self.inner.write(addr, size, current | (1 << 8))?;
+        }
+        self.comparisons += 1;
+        self.inner.compare_exchange(addr, size, expected, value)
     }
 }
 
@@ -339,6 +336,7 @@ fn sv39_hart(priv_mode: Priv) -> Hart {
 #[test]
 fn pte_ad_update_preserves_concurrent_update() {
     let mut bus = RacyPteBus {
+        comparisons: 0,
         inner: RamBus {
             mem: vec![0; 0x4_0000],
         },
@@ -351,35 +349,32 @@ fn pte_ad_update_preserves_concurrent_update() {
     let mut hart = sv39_hart(Priv::S);
     hart.run(&mut bus, 100);
     assert_eq!(hart.regs[3], 41);
+    assert_eq!(bus.comparisons, 2, "the changed PTE was re-read");
     let pte = bus.inner.read64(data_pte);
     assert_ne!(pte & A, 0, "A set");
     assert_ne!(pte & (1 << 8), 0, "concurrent RSW update preserved");
 }
 
 #[test]
-fn mxr_does_not_apply_to_u_mode() {
-    // U page, X-only, A/D preset; MXR=1. U-mode load must page-fault
-    // (MXR alters S-mode / MPRV loads only).
+fn mxr_applies_to_u_mode_loads() {
     let mut bus = RamBus {
         mem: vec![0; 0x4_0000],
     };
     setup_sv39(&mut bus, V | X | U | A | D);
-    // Code page needs U too for U fetch; patch its PTE flags via a
-    // second setup is overkill: run the load from S with MPRV-style
-    // check instead is not U. So set code PTE U bit directly.
     let l0 = ROOT_PT + 0x2000;
     let code_pte = (l0 + ((VA_CODE >> 12) & 0x1ff) * 8) as usize;
     let pte = bus.read64(code_pte);
     bus.write64(code_pte, pte | U);
     bus.load(PA_CODE as usize, &[0x0000_b183, 0x0010_0073]);
+    bus.write64(PA_DATA as usize, 41);
+
+    let mut hart = sv39_hart(Priv::U);
+    assert_eq!(hart.run(&mut bus, 100).exit, Some(brisk::Exit::Trap(13)));
+
     let mut hart = sv39_hart(Priv::U);
     hart.csr.mstatus |= 1 << 19; // MXR
-    let result = hart.run(&mut bus, 100);
-    assert_eq!(
-        result.exit,
-        Some(brisk::Exit::Trap(13)),
-        "U load from X-only page faults despite MXR"
-    );
+    assert_eq!(hart.run(&mut bus, 100).exit, Some(brisk::Exit::Ebreak));
+    assert_eq!(hart.regs[3], 41);
 }
 
 #[test]
@@ -388,4 +383,45 @@ fn compressed_hint_and_fp_zero_destination_decode() {
     assert!(decode(0x6005, 0).is_some(), "c.lui x0,1 is a HINT");
     assert!(decode(0x2002, 0).is_some(), "c.fldsp f0,0(sp) is legal");
     assert!(decode(0x6001, 0).is_none(), "c.lui nzimm=0 is reserved");
+}
+
+#[test]
+fn decoded_blocks_forward_fence_hooks() {
+    struct FenceBus {
+        ram: RamBus,
+        events: Vec<(u8, u8)>,
+        instruction_fences: u32,
+    }
+
+    impl Bus for FenceBus {
+        fn read(&mut self, addr: u64, size: u8) -> Result<u64, BusError> {
+            self.ram.read(addr, size)
+        }
+
+        fn write(&mut self, addr: u64, size: u8, value: u64) -> Result<(), BusError> {
+            self.ram.write(addr, size, value)
+        }
+
+        fn fence(&mut self, pred: u8, succ: u8) {
+            self.events.push((pred, succ));
+        }
+
+        fn fence_i(&mut self) {
+            self.instruction_fences += 1;
+        }
+    }
+
+    let mut bus = FenceBus {
+        ram: RamBus { mem: vec![0; 4096] },
+        events: Vec::new(),
+        instruction_fences: 0,
+    };
+    // fence rw,w; fence.i; ebreak
+    bus.ram.load(0, &[0x0310_000f, 0x0000_100f, 0x0010_0073]);
+    assert_eq!(
+        Hart::new(0, 0).run(&mut bus, 3).exit,
+        Some(brisk::Exit::Ebreak)
+    );
+    assert_eq!(bus.events, [(3, 1)]);
+    assert_eq!(bus.instruction_fences, 1);
 }
