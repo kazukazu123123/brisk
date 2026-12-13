@@ -84,8 +84,9 @@ the memory itself (host CAS over atomic cells, not a lock plain
 stores do not take), LR recording a reservation in a shared
 monitor before reading, SC succeeding only while that reservation
 stands, and plain stores notifying the monitor. Page-table A/D
-updates also go through `atomic_rmw` (OR), so they compose with
-concurrent software PTE updates. The `ram()` fast-path slice must
+updates use `compare_exchange`; shared-memory hosts must override it
+with an atomic conditional store so the walker can retry after a
+concurrent PTE change. The `ram()` fast-path slice must
 be exclusive to the hart; SMP hosts should serve shared RAM
 through `read`/`write` and the atomic hooks instead. `fence`
 defaults to a full host fence; `fence_i` lets the host invalidate

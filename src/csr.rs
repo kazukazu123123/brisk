@@ -517,9 +517,8 @@ impl Csrs {
                     cfg & 0x80 != 0 && (cfg >> 3) & 0x3 == 1
                 };
                 if !locked && !next_locked_tor {
-                    // addr>>2: 54 bits on RV64, 30 on RV32 (34-bit
-                    // physical addresses).
-                    let bits = if rv32 { 30 } else { 54 };
+                    // addr >> 2: 54 bits on RV64, 32 bits on RV32.
+                    let bits = if rv32 { 32 } else { 54 };
                     self.pmpaddr[i] = value & ((1u64 << bits) - 1);
                 }
             }

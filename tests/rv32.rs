@@ -394,7 +394,7 @@ fn pmp_cfg_mapping_rv32() {
         csrrs(12, PMPCFG0, 0), // entries 0-3 untouched
         addi(10, 0, -1),
         csrrw(0, PMPADDR0 + 4, 10),
-        csrrs(13, PMPADDR0 + 4, 0), // masked to 30 bits
+        csrrs(13, PMPADDR0 + 4, 0), // bits 33:2 of the physical address
         addi(10, 0, 0x1f),
         csrrw(0, PMPCFG3, 10), // entry 12
         csrrs(14, PMPCFG3, 0),
@@ -404,7 +404,7 @@ fn pmp_cfg_mapping_rv32() {
     ]);
     assert_eq!(hart.regs[11], 0x1f);
     assert_eq!(hart.regs[12], 0);
-    assert_eq!(hart.regs[13], 0x3fff_ffff);
+    assert_eq!(hart.regs[13], u32::MAX as u64);
     assert_eq!(hart.regs[14], 0x1f);
     assert_eq!(hart.regs[15], 0);
     assert_eq!(hart.regs[16], 0);

@@ -25,9 +25,9 @@
 //!   (any store to the reservation granule by any hart or device
 //!   breaks it; the host's [`Bus::write`] path must therefore notify
 //!   its monitor).
-//! * Page-table A/D updates use [`Bus::atomic_rmw`] with
-//!   [`AtomicOp::Or`], so they compose with concurrent software
-//!   PTE updates instead of overwriting them.
+//! * Page-table A/D updates use [`Bus::compare_exchange`]. A host
+//!   sharing page tables with other harts or devices must override it
+//!   with an atomic comparison and store against all other accesses.
 //! * [`Bus::ram`] returns an exclusive slice: the host must not
 //!   hand out a slice that other harts/devices access concurrently.
 //!   SMP hosts should leave it `None` and serve accesses through
@@ -191,6 +191,24 @@ pub trait Bus {
         self.write(addr, size, op.compute(old, operand, size))?;
         order.fence_after();
         Ok(old)
+    }
+
+    /// Update a page-table entry only if all its bytes still match
+    /// `expected`. Return whether the store occurred. A successful
+    /// write has the same reservation effects as [`Bus::write`].
+    /// The default read/compare/write is for single-hart memory.
+    fn compare_exchange(
+        &mut self,
+        addr: u64,
+        size: u8,
+        expected: u64,
+        value: u64,
+    ) -> Result<bool, BusError> {
+        if self.read(addr, size)? != expected {
+            return Ok(false);
+        }
+        self.write(addr, size, value)?;
+        Ok(true)
     }
 
     /// Load-reserved: record a reservation on `addr` in the host's

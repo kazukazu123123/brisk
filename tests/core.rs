@@ -1,6 +1,6 @@
 //! Integration tests: RV64IMAC + Zicsr + Zifencei, M-mode.
 
-use brisk::{Bus, BusError, Exit, Hart};
+use brisk::{Bus, BusError, Config, Exit, Hart, Priv};
 
 const RAM_SIZE: usize = 64 * 1024;
 
@@ -744,4 +744,92 @@ fn decode_trap_counts_against_budget() {
     assert_eq!(result.steps, 1);
     assert_eq!(hart.pc, 0x1000); // handler entry, not yet executed
     assert_eq!(hart.csr.mcause, 2);
+}
+
+#[test]
+fn fetch_and_decode_faults_do_not_retire() {
+    let mut bus = RamBus::new();
+    for (pc, cause) in [(0, 2), (RAM_SIZE as u64, 1)] {
+        let mut hart = Hart::new(0, pc);
+        let result = hart.run(&mut bus, 1);
+        assert_eq!((result.steps, result.exit), (1, Some(Exit::Trap(cause))));
+        assert_eq!(hart.csr.minstret, 0);
+    }
+}
+
+#[test]
+fn control_transfer_checks_ialign_before_writing_link() {
+    for config in [Config::rv32i(), Config::rv64i()] {
+        for word in [j(1, 2), i(0x67, 1, 0, 0, 2), b(0, 0, 0, 2)] {
+            let mut bus = RamBus::new();
+            bus.load(0, &[word]);
+            let mut hart = Hart::with_config(0, 0, config);
+            let result = hart.run(&mut bus, 1);
+            assert_eq!(
+                (result.exit, hart.pc, hart.regs[1]),
+                (Some(Exit::Trap(0)), 0, 0)
+            );
+            assert_eq!(hart.csr.mtval, 2);
+        }
+
+        let mut bus = RamBus::new();
+        bus.load(0, &[b(1, 0, 0, 2)]);
+        let mut hart = Hart::with_config(0, 0, config);
+        assert_eq!(hart.run(&mut bus, 1).exit, None);
+        assert_eq!(hart.pc, 4);
+    }
+}
+
+#[test]
+fn inhibited_counters_read_as_constant() {
+    let mut bus = RamBus::new();
+    bus.load(0, &[addi(0, 0, 0), csrrs(5, 0xb00, 0), csrrs(6, 0xb02, 0)]);
+    let mut hart = Hart::new(0, 0);
+    hart.csr.mcountinhibit = 5;
+    hart.csr.mcycle = 10;
+    hart.csr.minstret = 20;
+    hart.run(&mut bus, 3);
+    assert_eq!((hart.regs[5], hart.regs[6]), (10, 20));
+}
+
+#[test]
+fn counter_inhibit_changes_at_the_csr_instruction_boundary() {
+    let mut bus = RamBus::new();
+    let nop = addi(0, 0, 0);
+    bus.load(0, &[nop, csrrw(0, 0x320, 1), nop, csrrw(0, 0x320, 0), nop]);
+    for budget in [1, 5] {
+        let mut hart = Hart::new(0, 0);
+        hart.regs[1] = 5;
+        for _ in 0..(5 / budget) {
+            hart.run(&mut bus, budget);
+        }
+        assert_eq!((hart.csr.mcycle, hart.csr.minstret), (3, 3));
+    }
+}
+
+#[test]
+fn explicit_minstret_write_overrides_its_retirement() {
+    let mut bus = RamBus::new();
+    bus.load(0, &[csrrw(0, 0xb02, 1), csrrs(5, 0xb02, 0)]);
+    let mut hart = Hart::new(0, 0);
+    hart.regs[1] = 11;
+    hart.run(&mut bus, 2);
+    assert_eq!(hart.regs[5], 11);
+    assert_eq!(hart.csr.minstret, 12);
+}
+
+#[test]
+fn machine_target_interrupt_takes_priority_over_supervisor_target() {
+    let mut bus = RamBus::new();
+    bus.load(4, &[addi(0, 0, 0)]);
+    let mut hart = Hart::new(0, 0);
+    hart.priv_mode = Priv::U;
+    hart.csr.mtvec = 4;
+    hart.csr.stvec = 8;
+    hart.csr.mideleg = 1 << 9;
+    hart.csr.mie = (1 << 1) | (1 << 9);
+    hart.set_interrupt((1 << 1) | (1 << 9));
+    hart.run(&mut bus, 1);
+    assert_eq!(hart.csr.mcause, (1 << 63) | 1);
+    assert_eq!((hart.csr.mepc, hart.csr.scause), (0, 0));
 }
