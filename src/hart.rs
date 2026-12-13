@@ -348,7 +348,10 @@ impl Hart {
                     continue;
                 }
                 match self.decode_block(bus, block_pc) {
-                    Ok(block) => *entry = Some(Box::new(block)),
+                    Ok(block) => match entry {
+                        Some(existing) => **existing = block,
+                        None => *entry = Some(Box::new(block)),
+                    },
                     Err((cause, tval)) => {
                         // Count the faulting fetch like an execution-time trap.
                         done += 1;
